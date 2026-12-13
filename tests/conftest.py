@@ -7,8 +7,10 @@ import asyncio
 from collections import Counter
 from typing import Any
 
+import fakeredis
 import httpx
 import pytest
+from fakeredis import aioredis
 
 from mock_servers.server import create_mock_app, orders_server, payments_server
 from tollgate.app import create_app
@@ -45,7 +47,7 @@ class RoutingTransport(httpx.AsyncBaseTransport):
 
 
 class FakeClock:
-    """A clock tests move by hand, so rate-limit tests never sleep."""
+    """A clock tests move by hand, so circuit-breaker tests never sleep."""
 
     def __init__(self) -> None:
         self.now = 1000.0
@@ -63,7 +65,7 @@ def make_config(**overrides: Any) -> GatewayConfig:
         "agents": {
             "tester": {"allow": ["*"]},
             "readonly-bot": {"allow": ["orders__*"]},
-            "limited-bot": {"allow": ["*"], "rate_limit": {"per_minute": 60, "burst": 2}},
+            "limited-bot": {"allow": ["*"], "rate_limit": {"per_minute": 600, "burst": 2}},  # 10/s
         },
     }
     data.update(overrides)
@@ -95,24 +97,35 @@ def clock():
 
 
 @pytest.fixture
-async def gateway_client(upstream_apps, clock):
+async def redis():
+    """An in-memory Redis (with Lua), private to one test."""
+    r = aioredis.FakeRedis(server=fakeredis.FakeServer())
+    yield r
+    await r.aclose()
+
+
+@pytest.fixture
+async def gateway_client(upstream_apps, clock, redis):
     upstream_http = httpx.AsyncClient(transport=RoutingTransport(upstream_apps))
-    app = create_app(make_config(), SECRET, client=upstream_http, clock=clock)
+    app = create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as client:
         yield client
     await upstream_http.aclose()
 
 
 async def post_rpc(client: httpx.AsyncClient, method: str, params: dict | None = None,
-                   agent: str = "tester", req_id: int = 1) -> httpx.Response:
+                   agent: str = "tester", req_id: int = 1, idem_key: str | None = None) -> httpx.Response:
     body: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
     if params is not None:
         body["params"] = params
-    return await client.post("/mcp", json=body, headers=auth_header(agent))
+    headers = auth_header(agent)
+    if idem_key is not None:
+        headers["Idempotency-Key"] = idem_key
+    return await client.post("/mcp", json=body, headers=headers)
 
 
 async def rpc(client: httpx.AsyncClient, method: str, params: dict | None = None,
-              agent: str = "tester", req_id: int = 1) -> dict:
-    resp = await post_rpc(client, method, params, agent, req_id)
+              agent: str = "tester", req_id: int = 1, idem_key: str | None = None) -> dict:
+    resp = await post_rpc(client, method, params, agent, req_id, idem_key)
     assert resp.status_code == 200, resp.text
     return resp.json()

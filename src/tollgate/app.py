@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -11,30 +12,39 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from . import __version__
 from .auth import AuthError, Authenticator
+from .breaker import Clock
 from .config import GatewayConfig
 from .jsonrpc import (
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    STATE_STORE_UNAVAILABLE,
     UNAUTHENTICATED,
     RpcError,
     error_response,
     result_response,
 )
+from .idempotency import IdempotencyStore, fingerprint, replay
 from .policy import Policy
-from .ratelimit import Clock, RateLimited, RateLimiter
+from .ratelimit import RateLimited, RateLimiter
 from .registry import ToolRegistry
 from .upstream import Upstream, UpstreamError, to_rpc_error
 
 log = logging.getLogger(__name__)
 
+LOCK_MARGIN_S = 5  # extra time on an idempotency key's in-progress marker
+MAX_IDEMPOTENCY_KEY_LEN = 255
+
 
 class Gateway:
-    def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock):
+    def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock,
+                 redis: Redis):
         self.config = config
         self.client = client
         upstreams = [Upstream(u, client, config.protocol_version, clock) for u in config.upstreams]
@@ -42,9 +52,10 @@ class Gateway:
         self.auth = Authenticator(jwt_secret, config.auth.issuer, config.auth.audience)
         self.policy = Policy({name: a.allow for name, a in config.agents.items()})
         limits = {name: a.rate_limit for name, a in config.agents.items() if a.rate_limit}
-        self.limiter = RateLimiter(limits, clock)
+        self.limiter = RateLimiter(redis, limits)
+        self.idempotency = IdempotencyStore(redis, config.idempotency_ttl_s)
 
-    async def handle(self, agent: str, method: str, params: dict[str, Any]) -> Any:
+    async def handle(self, agent: str, method: str, params: dict[str, Any], idem_key: str | None = None) -> Any:
         if method == "ping":
             return {}
         if method == "initialize":
@@ -61,24 +72,56 @@ class Gateway:
                 result["_meta"] = {"tollgate/unavailableUpstreams": failed}
             return result
         if method == "tools/call":
-            name = params.get("name")
-            if not isinstance(name, str):
-                raise RpcError(INVALID_PARAMS, "tools/call requires a string 'name'")
-            if not self.policy.is_allowed(agent, name):
-                # Same error as a tool that doesn't exist, so agents can't probe
-                # for hidden tools. The real reason goes to the log.
-                log.warning("agent %s denied %s by policy", agent, name)
-                raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
-            self.limiter.check(agent)  # raises RateLimited
-            upstream, tool = self.registry.resolve(name)
-            forwarded = {**params, "name": tool}
-            retry_safe = self.registry.is_retry_safe(upstream, tool)
-            try:
-                return await upstream.rpc("tools/call", forwarded, retry_safe=retry_safe)
-            except UpstreamError as exc:
-                log.warning("tools/call %s failed: %s", name, exc)
-                raise to_rpc_error(exc) from exc
+            return await self.call_tool(agent, params, idem_key)
         raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    async def call_tool(self, agent: str, params: dict[str, Any], idem_key: str | None) -> Any:
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise RpcError(INVALID_PARAMS, "tools/call requires a string 'name'")
+        if not self.policy.is_allowed(agent, name):
+            # Same error as a tool that doesn't exist, so agents can't probe
+            # for hidden tools. The real reason goes to the log.
+            log.warning("agent %s denied %s by policy", agent, name)
+            raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
+        await self.limiter.check(agent)  # raises RateLimited
+        upstream, tool = self.registry.resolve(name)
+
+        if idem_key is None:
+            try:
+                return await self._forward(upstream, tool, params)
+            except UpstreamError as exc:
+                raise to_rpc_error(exc) from exc
+
+        fp = fingerprint(name, params.get("arguments"))
+        lock_ttl_s = math.ceil(upstream.cfg.timeout_s * len(upstream.replicas)) + LOCK_MARGIN_S
+        saved = await self.idempotency.claim(agent, idem_key, fp, lock_ttl_s)
+        if saved is not None:
+            log.info("agent %s: replayed saved response for Idempotency-Key %s", agent, idem_key)
+            return replay(saved)
+
+        try:
+            result = await self._forward(upstream, tool, params)
+        except UpstreamError as exc:
+            err = to_rpc_error(exc)
+            if exc.maybe_executed:  # may have run: never let a retry run it again
+                await self.idempotency.save(agent, idem_key, fp, {"error": err.to_dict()})
+            else:                   # certainly didn't run: let a retry try again
+                await self.idempotency.release(agent, idem_key)
+            raise err from exc
+        except RpcError as err:     # the server answered with an error: save it like a result
+            await self.idempotency.save(agent, idem_key, fp, {"error": err.to_dict()})
+            raise
+        await self.idempotency.save(agent, idem_key, fp, {"result": result})
+        return result
+
+    async def _forward(self, upstream: Upstream, tool: str, params: dict[str, Any]) -> Any:
+        retry_safe = self.registry.is_retry_safe(upstream, tool)
+        try:
+            return await upstream.rpc("tools/call", {**params, "name": tool}, retry_safe=retry_safe)
+        except UpstreamError as exc:
+            log.warning("tools/call %s__%s failed: %s", upstream.name, tool, exc)
+            raise
 
 
 def create_app(
@@ -86,16 +129,23 @@ def create_app(
     jwt_secret: str,
     client: httpx.AsyncClient | None = None,
     clock: Clock = time.monotonic,
+    redis: Redis | None = None,
 ) -> FastAPI:
     owns_client = client is None
     http = client or httpx.AsyncClient(limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
-    gateway = Gateway(config, http, jwt_secret, clock)
+    owns_redis = redis is None
+    store = redis or Redis.from_url(config.redis_url)
+    gateway = Gateway(config, http, jwt_secret, clock, store)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        if owns_redis:
+            await store.ping()  # fail at startup, not on the first tool call
         yield
         if owns_client:
             await http.aclose()
+        if owns_redis:
+            await store.aclose()
 
     app = FastAPI(title="Tollgate", version=__version__, lifespan=lifespan)
     app.state.gateway = gateway
@@ -133,8 +183,13 @@ def create_app(
         if not isinstance(params, dict):
             return JSONResponse(error_response(req_id, RpcError(INVALID_PARAMS, "params must be an object")))
 
+        idem_key = request.headers.get("idempotency-key")
+        if idem_key is not None and not 0 < len(idem_key) <= MAX_IDEMPOTENCY_KEY_LEN:
+            return JSONResponse(error_response(req_id, RpcError(
+                INVALID_REQUEST, f"Idempotency-Key must be 1-{MAX_IDEMPOTENCY_KEY_LEN} characters")))
+
         try:
-            result = await gateway.handle(agent, body["method"], params)
+            result = await gateway.handle(agent, body["method"], params, idem_key)
         except RateLimited as err:
             return JSONResponse(
                 error_response(req_id, err),
@@ -143,6 +198,9 @@ def create_app(
             )
         except RpcError as err:
             return JSONResponse(error_response(req_id, err))
+        except RedisError:  # fail closed: without Redis, limits and idempotency can't be kept
+            log.exception("Redis unavailable for %s", body["method"])
+            return JSONResponse(error_response(req_id, RpcError(STATE_STORE_UNAVAILABLE, "Gateway state store unavailable")))
         except Exception:  # never leak a stack trace to the agent
             log.exception("unhandled error for %s", body["method"])
             return JSONResponse(error_response(req_id, RpcError(-32603, "Internal error")))

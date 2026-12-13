@@ -10,6 +10,9 @@ upstreams:
     timeout_s: 5
     breaker: { failure_threshold: 5, reset_timeout_s: 10 }
 
+# Rate-limit buckets and idempotency keys live here (docker compose up -d redis).
+redis_url: "redis://127.0.0.1:6379/0"
+
 # Tokens must be HS256 JWTs signed with the TOLLGATE_JWT_SECRET env var.
 auth:
   issuer: tollgate-dev

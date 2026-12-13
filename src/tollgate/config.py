@@ -50,6 +50,8 @@ class GatewayConfig(BaseModel):
     protocol_version: str = "2026-07-28"
     auth: AuthConfig = Field(default_factory=AuthConfig)
     agents: dict[str, AgentConfig] = Field(default_factory=dict)  # unlisted agents may use nothing
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    idempotency_ttl_s: int = Field(default=86400, gt=0, description="How long saved responses are kept.")
 
     @model_validator(mode="after")
     def _check_names(self) -> "GatewayConfig":

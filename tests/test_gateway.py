@@ -44,10 +44,10 @@ async def test_upstream_jsonrpc_error_passthrough(gateway_client):
     assert "missing" in resp["error"]["message"]
 
 
-async def test_down_upstream_is_isolated():
+async def test_down_upstream_is_isolated(redis):
     # payments has no app behind it: connections are refused.
     upstream_http = httpx.AsyncClient(transport=RoutingTransport({"orders": create_mock_app(orders_server())}))
-    app = create_app(make_config(), SECRET, client=upstream_http)
+    app = create_app(make_config(), SECRET, client=upstream_http, redis=redis)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
         listed = await rpc(client, "tools/list")
         assert [t["name"] for t in listed["result"]["tools"]] == ["orders__lookup_order"]

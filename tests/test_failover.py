@@ -39,15 +39,15 @@ def transport(servers):
     return RoutingTransport({host: create_mock_app(srv) for host, srv in servers.items()})
 
 
-async def make_client(transport, clock, orders_extra=None):
+async def make_client(transport, clock, redis, orders_extra=None):
     config = make_config(upstreams=[upstream("orders", **(orders_extra or {})), upstream("payments")])
-    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=clock)
+    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=clock, redis=redis)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate")
 
 
 @pytest.fixture
-async def client(transport, clock):
-    async with await make_client(transport, clock) as c:
+async def client(transport, clock, redis):
+    async with await make_client(transport, clock, redis) as c:
         yield c
 
 
@@ -89,8 +89,8 @@ async def test_unknown_tool_hints_mean_no_failover(client, servers):
     assert resp["error"]["code"] == UPSTREAM_OUTCOME_UNKNOWN
 
 
-async def test_config_override_beats_server_hint(transport, clock, servers):
-    async with await make_client(transport, clock, {"retry_safe": {"lookup_order": False}}) as client:
+async def test_config_override_beats_server_hint(transport, clock, redis, servers):
+    async with await make_client(transport, clock, redis, {"retry_safe": {"lookup_order": False}}) as client:
         await rpc(client, "tools/list")
         servers["orders-a"].fault = SLOW
         resp = await rpc(client, "tools/call", LOOKUP)

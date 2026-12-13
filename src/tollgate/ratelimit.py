@@ -1,19 +1,44 @@
-"""Per-agent rate limiting with token buckets (in memory, per gateway instance).
+"""Per-agent rate limiting with token buckets stored in Redis.
 
-Each gateway instance keeps its own buckets, so with N instances an agent can
-make up to N times its limit. Milestone 3 moves the buckets to Redis.
+Every gateway instance shares the same buckets, so an agent's limit holds no
+matter how many instances run. The bucket update runs as one Lua script, so
+Redis executes it atomically: two instances can't both take the last token.
 """
 
 from __future__ import annotations
 
 import math
-import time
-from typing import Callable
+
+from redis.asyncio import Redis
 
 from .config import RateLimitConfig
 from .jsonrpc import RATE_LIMITED, RpcError
 
-Clock = Callable[[], float]
+# KEYS[1] = bucket key, ARGV[1] = refill rate (tokens/s), ARGV[2] = burst.
+# Returns the seconds to wait as a string ("0" = allowed): Lua numbers that
+# Redis returns are cut to integers, which would turn 0.5 s into 0.
+TOKEN_BUCKET = """
+local rate = tonumber(ARGV[1])
+local burst = tonumber(ARGV[2])
+local t = redis.call('TIME')                       -- Redis's clock, shared by all instances
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+
+local saved = redis.call('HMGET', KEYS[1], 'tokens', 'updated')
+local tokens = tonumber(saved[1]) or burst         -- a new bucket starts full
+local updated = tonumber(saved[2]) or now
+
+tokens = math.min(burst, tokens + (now - updated) * rate)
+local wait = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+else
+  wait = (1 - tokens) / rate
+end
+
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'updated', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(burst / rate) + 1)  -- a full bucket needs no key
+return tostring(wait)
+"""
 
 
 class RateLimited(RpcError):
@@ -22,46 +47,18 @@ class RateLimited(RpcError):
         super().__init__(RATE_LIMITED, "Rate limit exceeded", {"retryAfterSeconds": self.retry_after_s})
 
 
-class TokenBucket:
-    """Holds up to `burst` tokens and refills at `rate_per_s`. Each call takes one."""
-
-    def __init__(self, rate_per_s: float, burst: int, now: float):
-        self.rate = rate_per_s
-        self.capacity = burst
-        self.tokens = float(burst)  # start full, so an agent can burst right away
-        self.updated = now
-
-    def take(self, now: float) -> float:
-        """Take one token. Return 0 if allowed, else the seconds until one is free."""
-        elapsed = now - self.updated
-        self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
-        self.updated = now
-        if self.tokens >= 1:
-            self.tokens -= 1
-            return 0.0
-        return (1 - self.tokens) / self.rate
-
-
 class RateLimiter:
-    def __init__(self, limits: dict[str, RateLimitConfig], clock: Clock = time.monotonic):
+    def __init__(self, redis: Redis, limits: dict[str, RateLimitConfig]):
         """`limits` maps agent id -> its limit. Agents without one are not limited."""
         self._limits = limits
-        self._clock = clock  # injectable, so tests can move time forward
-        self._buckets: dict[str, TokenBucket] = {}  # only configured agents: bounded memory
+        self._script = redis.register_script(TOKEN_BUCKET)
 
-    def check(self, agent: str) -> None:
-        """Raise RateLimited if the agent is over its limit.
-
-        No lock is needed: this runs on the event loop and never awaits, so two
-        requests cannot interleave inside it.
-        """
+    async def check(self, agent: str) -> None:
+        """Raise RateLimited if the agent is over its limit."""
         limit = self._limits.get(agent)
         if limit is None:
             return
-        now = self._clock()
-        bucket = self._buckets.get(agent)
-        if bucket is None:
-            bucket = self._buckets[agent] = TokenBucket(limit.per_minute / 60, limit.burst, now)
-        wait = bucket.take(now)
+        wait = float(await self._script(keys=[f"tollgate:ratelimit:{agent}"],
+                                        args=[limit.per_minute / 60, limit.burst]))
         if wait > 0:
             raise RateLimited(wait)

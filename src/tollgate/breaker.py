@@ -16,9 +16,11 @@ from typing import Callable
 
 CLOSED, OPEN, HALF_OPEN = "closed", "open", "half_open"
 
+Clock = Callable[[], float]  # seconds; injectable so tests can move time
+
 
 class CircuitBreaker:
-    def __init__(self, failure_threshold: int, reset_timeout_s: float, clock: Callable[[], float]):
+    def __init__(self, failure_threshold: int, reset_timeout_s: float, clock: Clock):
         self.failure_threshold = failure_threshold
         self.reset_timeout_s = reset_timeout_s
         self._clock = clock
