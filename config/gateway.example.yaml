@@ -1,0 +1,10 @@
+# Copy to config/gateway.yaml (git-ignored) and edit.
+protocol_version: "2026-07-28"
+separator: "__"          # agents see tools as <upstream>__<tool>, e.g. payments__refund_order
+upstreams:
+  - name: orders
+    urls: ["http://127.0.0.1:9001/mcp"]
+    timeout_s: 5
+  - name: payments
+    urls: ["http://127.0.0.1:9002/mcp"]   # replicas added in Milestone 3
+    timeout_s: 5
