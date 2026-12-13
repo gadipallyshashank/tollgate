@@ -12,6 +12,8 @@ INTERNAL_ERROR = -32603
 
 # Gateway-specific (implementation-defined range -32000..-32099)
 UPSTREAM_UNAVAILABLE = -32001
+UNAUTHENTICATED = -32002
+RATE_LIMITED = -32003
 
 
 class RpcError(Exception):

@@ -8,7 +8,7 @@ from tollgate.app import create_app
 from tollgate.jsonrpc import INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR, UPSTREAM_UNAVAILABLE
 from tollgate.upstream import _parse_sse
 
-from .conftest import RoutingTransport, make_config, rpc
+from .conftest import SECRET, RoutingTransport, auth_header, make_config, rpc
 
 
 async def test_tools_list_aggregates_and_namespaces(gateway_client):
@@ -47,7 +47,7 @@ async def test_upstream_jsonrpc_error_passthrough(gateway_client):
 async def test_down_upstream_is_isolated():
     # payments has no app behind it: connections are refused.
     upstream_http = httpx.AsyncClient(transport=RoutingTransport({"orders": create_mock_app(orders_server())}))
-    app = create_app(make_config(), client=upstream_http)
+    app = create_app(make_config(), SECRET, client=upstream_http)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
         listed = await rpc(client, "tools/list")
         assert [t["name"] for t in listed["result"]["tools"]] == ["orders__lookup_order"]
@@ -60,12 +60,13 @@ async def test_down_upstream_is_isolated():
 
 
 async def test_notification_gets_202(gateway_client):
-    resp = await gateway_client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    resp = await gateway_client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                     headers=auth_header())
     assert resp.status_code == 202
 
 
 async def test_parse_error(gateway_client):
-    resp = await gateway_client.post("/mcp", content=b"{not json")
+    resp = await gateway_client.post("/mcp", content=b"{not json", headers=auth_header())
     assert resp.json()["error"]["code"] == PARSE_ERROR
 
 

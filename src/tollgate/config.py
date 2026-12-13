@@ -16,10 +16,29 @@ class UpstreamConfig(BaseModel):
     timeout_s: float = Field(default=10.0, gt=0)
 
 
+class AuthConfig(BaseModel):
+    """Expected JWT claims. The signing secret comes from the environment, never from this file."""
+
+    issuer: str = "tollgate-dev"
+    audience: str = "tollgate"
+
+
+class RateLimitConfig(BaseModel):
+    per_minute: float = Field(gt=0, description="Steady rate the bucket refills at.")
+    burst: int = Field(default=1, ge=1, description="Calls allowed back to back when the bucket is full.")
+
+
+class AgentConfig(BaseModel):
+    allow: list[str] = Field(default_factory=list, description="Tool name patterns, e.g. 'orders__*'.")
+    rate_limit: RateLimitConfig | None = None  # None: not rate limited
+
+
 class GatewayConfig(BaseModel):
     upstreams: list[UpstreamConfig] = Field(min_length=1)
     separator: str = Field(default="__", min_length=1)
     protocol_version: str = "2026-07-28"
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    agents: dict[str, AgentConfig] = Field(default_factory=dict)  # unlisted agents may use nothing
 
     @model_validator(mode="after")
     def _check_names(self) -> "GatewayConfig":

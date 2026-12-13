@@ -6,7 +6,7 @@ AI agents call tools (refund an order, query a database, send an email) through 
 
 New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through one request and a double-refund example. [MCP gateway comparison](docs/mcp-gateway-comparison.md) covers the existing gateways and the gaps Tollgate targets.
 
-> **Status: Milestone 1 (basic proxy).** Authentication, policy, rate limiting, failover, idempotency and pinning are designed but not built yet. See [Roadmap](#roadmap).
+> **Status: Milestone 2 (access control) done.** Failover, idempotency and pinning are designed but not built yet. See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -15,6 +15,9 @@ New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through 
 - **Failure isolation.** If one server is down, `tools/list` still returns the other servers' tools and names the missing server in `_meta["tollgate/unavailableUpstreams"]`. A call to a down server returns JSON-RPC error `-32001` (upstream unavailable) instead of hanging.
 - **Stateless MCP.** Targets MCP revision 2026-07-28, which has no sessions, so any number of gateway instances can run behind a plain load balancer. `initialize` is still answered for clients on older revisions.
 - **Streamable HTTP upstreams.** Reads both plain JSON and Server-Sent Events responses from upstream servers.
+- **Authentication.** Every `/mcp` request needs a JWT (`Authorization: Bearer ...`), signed with HS256 and checked for signature, expiry, issuer and audience. The token's `sub` claim is the agent id. Missing or invalid tokens get HTTP 401 before the request body is even read.
+- **Per-agent tool policy.** Each agent has an allow list of tool name patterns (`orders__*`). `tools/list` only shows an agent the tools it may use, and a call to any other tool gets the same "Unknown tool" error as a tool that doesn't exist, so agents can't probe for hidden tools. Agents not in the config can use nothing.
+- **Rate limiting.** An optional token bucket per agent (`per_minute`, `burst`) on `tools/call`. Over the limit, the gateway returns HTTP 429 with a `Retry-After` header, and the call never reaches the tool server. Buckets are kept in memory, so each gateway instance enforces the limit separately; they move to Redis in Milestone 3.
 - **Mock servers.** `orders` and `payments` mock MCP servers with deterministic state. The payments mock records every refund it executes, so duplicate side effects can be counted exactly.
 
 ## Quickstart
@@ -26,7 +29,11 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 cp config/gateway.example.yaml config/gateway.yaml
+export TOLLGATE_JWT_SECRET=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
+# Windows PowerShell: $env:TOLLGATE_JWT_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
+
+Use the same secret in every terminal below.
 
 Start the two mock servers and the gateway, each in its own terminal:
 
@@ -36,18 +43,37 @@ python -m mock_servers payments --port 9002
 python -m tollgate --config config/gateway.yaml --port 8080
 ```
 
-List the tools, then issue a refund through the gateway:
+Make a test token for an agent from the config, then list its tools and issue a refund:
 
 ```bash
-curl -s localhost:8080/mcp -H 'Content-Type: application/json' \
+TOKEN=$(python -m tollgate.tokens support-bot)
+
+curl -s localhost:8080/mcp -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-curl -s localhost:8080/mcp -H 'Content-Type: application/json' \
+curl -s localhost:8080/mcp -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"payments__refund_order","arguments":{"order_id":9281,"amount":49.99}}}'
 # {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Refund of $49.99 issued for order 9281"}],"isError":false}}
 
 curl -s localhost:9002/_state     # what the payments server actually did
 # {"refunds":[{"order_id":9281,"amount":49.99}]}
+```
+
+What the access controls look like:
+
+```bash
+# No token
+curl -s localhost:8080/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+# HTTP 401: {"jsonrpc":"2.0","id":null,"error":{"code":-32002,"message":"Unauthorized"}}
+
+# readonly-bot may only use orders__* tools
+RO=$(python -m tollgate.tokens readonly-bot)
+curl -s localhost:8080/mcp -H 'Content-Type: application/json' -H "Authorization: Bearer $RO" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"payments__refund_order","arguments":{"order_id":9281,"amount":49.99}}}'
+# {"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Unknown tool: payments__refund_order"}}
+
+# support-bot is limited to 20 calls/minute with a burst of 5: the 6th quick call gets
+# HTTP 429 with "Retry-After: 3" and error code -32003.
 ```
 
 ## Configuration
@@ -62,9 +88,29 @@ upstreams:
   - name: payments
     urls: ["http://127.0.0.1:9002/mcp"]   # extra URLs become replicas in Milestone 3
     timeout_s: 5
+
+auth:                       # expected JWT claims; the secret comes from TOLLGATE_JWT_SECRET
+  issuer: tollgate-dev
+  audience: tollgate
+
+agents:                     # agent id = the token's "sub"; unlisted agents can use nothing
+  support-bot:
+    allow: ["orders__*", "payments__refund_order"]
+    rate_limit: { per_minute: 20, burst: 5 }
+  readonly-bot:
+    allow: ["orders__*"]    # no rate_limit: not limited
 ```
 
-Upstream names must be unique and must not contain the separator. Only the first URL is used until replica failover lands.
+Upstream names must be unique and must not contain the separator. Only the first URL is used until replica failover lands. The secret must be at least 32 bytes, and the gateway refuses to start without one.
+
+### Error codes
+
+| Situation | HTTP | JSON-RPC code |
+|---|---|---|
+| Missing or invalid token | 401 | -32002 |
+| Tool not allowed, or doesn't exist | 200 | -32602 (Unknown tool) |
+| Over the rate limit | 429 + `Retry-After` | -32003 |
+| Tool server unreachable | 200 | -32001 |
 
 ## Tests
 
@@ -72,13 +118,17 @@ Upstream names must be unique and must not contain the separator. Only the first
 pytest
 ```
 
-The tests run the gateway and the mock servers in one process, joined by an in-memory HTTP transport, so they need no ports or network. They cover tool aggregation and routing, unknown tools, error passthrough, a down upstream, notifications, parse errors and SSE parsing.
+The tests run the gateway and the mock servers in one process, joined by an in-memory HTTP transport, so they need no ports or network. They cover routing, error handling and a down upstream; authentication (expired, wrongly signed, `alg: none` and other bad tokens); tool policy; and rate limiting, using a fake clock so no test sleeps. Tests also check that refused calls never reach the tool server.
 
 ## Layout
 
 ```
 src/tollgate/
   app.py        FastAPI app and the /mcp endpoint
+  auth.py       JWT verification
+  policy.py     per-agent tool allow lists
+  ratelimit.py  per-agent token buckets
+  tokens.py     makes test tokens (python -m tollgate.tokens <agent>)
   registry.py   merges tools from all upstreams, resolves namespaced names
   upstream.py   JSON-RPC client for one upstream (JSON and SSE responses)
   jsonrpc.py    JSON-RPC 2.0 helpers and error codes
@@ -92,8 +142,8 @@ docs/           design notes
 ## Roadmap
 
 1. **Basic proxy:** registry, JSON-RPC forwarding, mock servers, tests. *(done)*
-2. **Access control:** JWT authentication, per-agent tool policy (also filters `tools/list`), rate limiting.
-3. **Reliability:** replicas, circuit breakers, failover, idempotency keys.
+2. **Access control:** JWT authentication, per-agent tool policy (also filters `tools/list`), rate limiting. *(done)*
+3. **Reliability:** replicas, circuit breakers, failover, idempotency keys, and rate-limit buckets moved to Redis.
 4. **Integrity and visibility:** tool-definition pinning (hash drift blocks the tool), audit log, OpenTelemetry traces.
 5. **Benchmarks:** p50/p99 latency overhead, throughput and failover time, plus an experiment that runs agents through Tollgate while a fault injector breaks the tool servers.
 
@@ -101,4 +151,4 @@ Benchmark numbers will be published here only after they have been measured.
 
 ## Stack
 
-Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, pytest. Planned: Redis (rate limits, idempotency), Postgres (audit log, tool pins), OpenTelemetry, Docker Compose, Locust or k6.
+Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, pytest. Planned: Redis (rate limits, idempotency), Postgres (audit log, tool pins), OpenTelemetry, Docker Compose, Locust or k6.

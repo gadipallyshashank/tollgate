@@ -97,10 +97,11 @@ Results will be published here once they have been measured.
 
 ## What exists today
 
-Milestone 1, the basic proxy:
+Milestones 1 and 2:
 
 - One `/mcp` endpoint that merges the tools of every configured server under namespaced names (`tools/list`) and routes each `tools/call` to the right server.
 - If one server is down, the others' tools are still listed, and the down server is named in `_meta`.
 - Two mock MCP servers (`orders` and `payments`) for tests and experiments.
+- **Steps 1–3 of the table:** JWT authentication, per-agent tool allow lists (which also filter `tools/list`), and per-agent rate limiting. Argument limits such as "refunds up to $100" are not built yet. A refused tool call returns "Unknown tool" rather than a "not permitted" error, so an agent can't tell a hidden tool from a missing one. Rate-limit counts are kept in each gateway instance's memory for now.
 
-Steps 1–7 in the table above are planned for Milestones 2–4. See the milestone list in the [README](../README.md#roadmap).
+Steps 4–7 are planned for Milestones 3 and 4. See the milestone list in the [README](../README.md#roadmap).

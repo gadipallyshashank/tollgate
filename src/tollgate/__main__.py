@@ -8,6 +8,7 @@ import logging
 import uvicorn
 
 from .app import create_app
+from .auth import load_secret
 from .config import load_config
 
 
@@ -19,7 +20,8 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    uvicorn.run(create_app(load_config(args.config)), host=args.host, port=args.port)
+    app = create_app(load_config(args.config), load_secret())
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

@@ -8,3 +8,16 @@ upstreams:
   - name: payments
     urls: ["http://127.0.0.1:9002/mcp"]   # replicas added in Milestone 3
     timeout_s: 5
+
+# Tokens must be HS256 JWTs signed with the TOLLGATE_JWT_SECRET env var.
+auth:
+  issuer: tollgate-dev
+  audience: tollgate
+
+# Agent id = the token's "sub" claim. Agents not listed here can use no tools.
+agents:
+  support-bot:
+    allow: ["orders__*", "payments__refund_order"]
+    rate_limit: { per_minute: 20, burst: 5 }
+  readonly-bot:
+    allow: ["orders__*"]
