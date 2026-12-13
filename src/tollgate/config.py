@@ -51,6 +51,7 @@ class GatewayConfig(BaseModel):
     auth: AuthConfig = Field(default_factory=AuthConfig)
     agents: dict[str, AgentConfig] = Field(default_factory=dict)  # unlisted agents may use nothing
     redis_url: str = "redis://127.0.0.1:6379/0"
+    postgres_dsn: str = "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"
     idempotency_ttl_s: int = Field(default=86400, gt=0, description="How long saved responses are kept.")
 
     @model_validator(mode="after")

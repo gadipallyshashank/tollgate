@@ -15,6 +15,7 @@ from fakeredis import aioredis
 from mock_servers.server import create_mock_app, orders_server, payments_server
 from tollgate.app import create_app
 from tollgate.config import GatewayConfig
+from .fakes import FakePinStore
 from tollgate.tokens import mint
 
 SECRET = "test-secret-that-is-at-least-32-bytes-long"
@@ -107,7 +108,7 @@ async def redis():
 @pytest.fixture
 async def gateway_client(upstream_apps, clock, redis):
     upstream_http = httpx.AsyncClient(transport=RoutingTransport(upstream_apps))
-    app = create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis)
+    app = create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis, pin_store=FakePinStore())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as client:
         yield client
     await upstream_http.aclose()

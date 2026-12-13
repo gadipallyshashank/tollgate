@@ -15,9 +15,10 @@ UPSTREAM_UNAVAILABLE = -32001
 UNAUTHENTICATED = -32002
 RATE_LIMITED = -32003
 UPSTREAM_OUTCOME_UNKNOWN = -32004  # failed after sending: the tool may have run
-STATE_STORE_UNAVAILABLE = -32005   # Redis is down: fail closed
+STATE_STORE_UNAVAILABLE = -32005   # Redis or Postgres is down: fail closed
 IDEMPOTENCY_IN_PROGRESS = -32006
 IDEMPOTENCY_KEY_REUSED = -32007
+TOOL_BLOCKED = -32008             # definition changed since approval
 
 
 class RpcError(Exception):

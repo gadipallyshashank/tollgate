@@ -12,6 +12,8 @@ upstreams:
 
 # Rate-limit buckets and idempotency keys live here (docker compose up -d redis).
 redis_url: "redis://127.0.0.1:6379/0"
+# Tool pins live here (docker compose up -d postgres; it listens on 5433).
+postgres_dsn: "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"
 
 # Tokens must be HS256 JWTs signed with the TOLLGATE_JWT_SECRET env var.
 auth:

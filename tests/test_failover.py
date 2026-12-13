@@ -15,6 +15,7 @@ from tollgate.app import create_app
 from tollgate.jsonrpc import UPSTREAM_OUTCOME_UNKNOWN, UPSTREAM_UNAVAILABLE
 
 from .conftest import SECRET, RoutingTransport, make_config, rpc
+from .fakes import FakePinStore
 
 TIMEOUT_S = 0.2
 SLOW = {"mode": "slow", "delay_s": 1.0}  # longer than TIMEOUT_S
@@ -41,7 +42,7 @@ def transport(servers):
 
 async def make_client(transport, clock, redis, orders_extra=None):
     config = make_config(upstreams=[upstream("orders", **(orders_extra or {})), upstream("payments")])
-    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=clock, redis=redis)
+    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=clock, redis=redis, pin_store=FakePinStore())
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate")
 
 
@@ -83,10 +84,14 @@ async def test_timeout_on_read_only_tool_fails_over(client, servers):
     assert resp["result"]["isError"] is False
 
 
-async def test_unknown_tool_hints_mean_no_failover(client, servers):
-    servers["orders-a"].fault = SLOW  # no tools/list yet, so read-only isn't known
+async def test_first_call_lists_tools_so_hints_are_known(client, servers, transport):
+    # No tools/list from the agent yet: the gateway lists (and pin-checks) the
+    # server itself before the first call, so lookup_order's readOnlyHint is
+    # known and the timed-out call may fail over.
+    servers["orders-a"].fault = SLOW
     resp = await rpc(client, "tools/call", LOOKUP)
-    assert resp["error"]["code"] == UPSTREAM_OUTCOME_UNKNOWN
+    assert resp["result"]["isError"] is False
+    assert transport.requests["orders-b"] == 2  # the listing, then the call
 
 
 async def test_config_override_beats_server_hint(transport, clock, redis, servers):

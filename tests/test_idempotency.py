@@ -25,6 +25,7 @@ from tollgate.jsonrpc import (
 )
 
 from .conftest import SECRET, FakeClock, RoutingTransport, make_config, post_rpc, rpc
+from .fakes import FakePinStore
 
 REFUND = {"name": "payments__refund_order", "arguments": {"order_id": 9281, "amount": 49.99}}
 
@@ -45,7 +46,7 @@ async def client(transport, redis):
         {"name": "orders", "urls": ["http://orders/mcp"]},
         {"name": "payments", "urls": ["http://payments/mcp"], "timeout_s": 0.2},
     ])
-    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=FakeClock(), redis=redis)
+    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=FakeClock(), redis=redis, pin_store=FakePinStore())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as c:
         yield c
 
@@ -102,6 +103,7 @@ async def test_concurrent_requests_with_same_key_run_once(client, payments):
 
 
 async def test_outcome_unknown_is_saved_so_a_retry_cannot_refund_twice(client, payments):
+    await rpc(client, "tools/list")  # list while healthy, so the slow fault hits the call itself
     payments.fault = {"mode": "slow", "delay_s": 1.0}  # refunds, then answers after the 0.2 s timeout
     first = await rpc(client, "tools/call", REFUND, idem_key="k")
     assert first["error"]["code"] == UPSTREAM_OUTCOME_UNKNOWN
@@ -135,7 +137,7 @@ async def test_key_length_is_checked(client):
 async def test_redis_down_fails_closed(transport, payments):
     server = fakeredis.FakeServer()
     redis = aioredis.FakeRedis(server=server)
-    app = create_app(make_config(), SECRET, client=httpx.AsyncClient(transport=transport), redis=redis)
+    app = create_app(make_config(), SECRET, client=httpx.AsyncClient(transport=transport), redis=redis, pin_store=FakePinStore())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as client:
         server.connected = False
         resp = await post_rpc(client, "tools/call", REFUND, idem_key="k")

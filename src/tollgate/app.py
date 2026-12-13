@@ -19,6 +19,7 @@ from . import __version__
 from .auth import AuthError, Authenticator
 from .breaker import Clock
 from .config import GatewayConfig
+from .db import DB_ERRORS, PostgresPinStore
 from .jsonrpc import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -31,6 +32,7 @@ from .jsonrpc import (
     result_response,
 )
 from .idempotency import IdempotencyStore, fingerprint, replay
+from .pins import PinChecker, PinStore
 from .policy import Policy
 from .ratelimit import RateLimited, RateLimiter
 from .registry import ToolRegistry
@@ -44,11 +46,11 @@ MAX_IDEMPOTENCY_KEY_LEN = 255
 
 class Gateway:
     def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock,
-                 redis: Redis):
+                 redis: Redis, pin_store: PinStore):
         self.config = config
         self.client = client
         upstreams = [Upstream(u, client, config.protocol_version, clock) for u in config.upstreams]
-        self.registry = ToolRegistry(upstreams, config.separator)
+        self.registry = ToolRegistry(upstreams, config.separator, PinChecker(pin_store))
         self.auth = Authenticator(jwt_secret, config.auth.issuer, config.auth.audience)
         self.policy = Policy({name: a.allow for name, a in config.agents.items()})
         limits = {name: a.rate_limit for name, a in config.agents.items() if a.rate_limit}
@@ -86,6 +88,7 @@ class Gateway:
             raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
         await self.limiter.check(agent)  # raises RateLimited
         upstream, tool = self.registry.resolve(name)
+        await self.registry.check_callable(upstream, tool)  # listed, and its pin matches
 
         if idem_key is None:
             try:
@@ -130,22 +133,32 @@ def create_app(
     client: httpx.AsyncClient | None = None,
     clock: Clock = time.monotonic,
     redis: Redis | None = None,
+    pin_store: PinStore | None = None,
 ) -> FastAPI:
+    """Build the app. Tests pass in their own client, clock and stores;
+    otherwise the real ones are created from the config."""
     owns_client = client is None
     http = client or httpx.AsyncClient(limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
     owns_redis = redis is None
     store = redis or Redis.from_url(config.redis_url)
-    gateway = Gateway(config, http, jwt_secret, clock, store)
+    owns_pins = pin_store is None
+    pins = pin_store or PostgresPinStore(config.postgres_dsn)
+    gateway = Gateway(config, http, jwt_secret, clock, store, pins)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # Fail at startup, not on the first tool call.
         if owns_redis:
-            await store.ping()  # fail at startup, not on the first tool call
+            await store.ping()
+        if owns_pins:
+            await pins.start()
         yield
         if owns_client:
             await http.aclose()
         if owns_redis:
             await store.aclose()
+        if owns_pins:
+            await pins.close()
 
     app = FastAPI(title="Tollgate", version=__version__, lifespan=lifespan)
     app.state.gateway = gateway
@@ -198,8 +211,8 @@ def create_app(
             )
         except RpcError as err:
             return JSONResponse(error_response(req_id, err))
-        except RedisError:  # fail closed: without Redis, limits and idempotency can't be kept
-            log.exception("Redis unavailable for %s", body["method"])
+        except (RedisError, *DB_ERRORS):  # fail closed: limits, idempotency and pins can't be checked
+            log.exception("state store unavailable for %s", body["method"])
             return JSONResponse(error_response(req_id, RpcError(STATE_STORE_UNAVAILABLE, "Gateway state store unavailable")))
         except Exception:  # never leak a stack trace to the agent
             log.exception("unhandled error for %s", body["method"])

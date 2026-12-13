@@ -1,7 +1,22 @@
-# Local Redis for Tollgate: rate-limit buckets and idempotency keys.
-#   docker compose up -d redis
+# Local services for Tollgate. Start what you need, e.g.:
+#   docker compose up -d redis postgres
+# The credentials are for local development only.
 services:
-  redis:
+  redis:          # rate-limit buckets and idempotency keys
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6379:6379"
+
+  postgres:       # tool pins (and, from Milestone 4b, the audit log)
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tollgate
+      POSTGRES_PASSWORD: tollgate
+      POSTGRES_DB: tollgate
+    ports:
+      - "127.0.0.1:5433:5432"   # 5433: leaves 5432 free for a locally installed Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:

@@ -6,7 +6,7 @@ AI agents call tools (refund an order, query a database, send an email) through 
 
 New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through one request and a double-refund example. [MCP gateway comparison](docs/mcp-gateway-comparison.md) covers the existing gateways and the gaps Tollgate targets.
 
-> **Status: Milestone 3 (reliability) done.** Tool-definition pinning, the audit log and tracing (Milestone 4) are designed but not built yet. See [Roadmap](#roadmap).
+> **Status: Milestone 4a (tool-definition pinning) done.** The audit log and tracing (4b, 4c) are designed but not built yet. See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -18,6 +18,7 @@ New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through 
 - **Authentication.** Every `/mcp` request needs a JWT (`Authorization: Bearer ...`), signed with HS256 and checked for signature, expiry, issuer and audience. The token's `sub` claim is the agent id. Missing or invalid tokens get HTTP 401 before the request body is even read.
 - **Per-agent tool policy.** Each agent has an allow list of tool name patterns (`orders__*`). `tools/list` only shows an agent the tools it may use, and a call to any other tool gets the same "Unknown tool" error as a tool that doesn't exist, so agents can't probe for hidden tools. Agents not in the config can use nothing.
 - **Rate limiting.** An optional token bucket per agent (`per_minute`, `burst`) on `tools/call`. Over the limit, the gateway returns HTTP 429 with a `Retry-After` header, and the call never reaches the tool server. Buckets live in Redis and are updated by one Lua script, so the limit holds across every gateway instance and two instances can't both take the last token.
+- **Tool-definition pinning.** Each tool's definition (description, schemas and annotations) is hashed and pinned in Postgres the first time Tollgate sees it. If a server later changes a tool, the gateway hides the tool from `tools/list`, refuses calls to it (-32008), and logs an alert, until an admin reviews and approves the change. This stops tool poisoning and "rug pulls". Annotations are pinned too: otherwise a server could flip `readOnlyHint` on a refund tool and make the gateway fail over (re-run) timed-out refunds. A call is only forwarded for a tool the gateway has listed and checked; on its first call to a server, the gateway lists that server first.
 - **Idempotency keys.** Send `Idempotency-Key: <key>` with a `tools/call`, and a retry with the same key gets the saved response instead of running the tool again, even through a different gateway instance. The key is claimed with Redis `SET NX`, so two requests racing with one key can't both run it. If the call may have run but the outcome is unknown (a timeout), that error is saved too, so a retry can't run it a second time. If the call certainly never arrived, the key is released and a retry can run it. Reusing a key for different arguments is refused. Keys are scoped per agent and kept for 24 hours.
 - **Replicas and circuit breakers.** Each upstream can list several replica URLs, tried in order. Each replica has its own circuit breaker: after a number of failures in a row it opens, and calls skip that replica until a trial call after the reset timeout succeeds.
 - **Failover that won't run a side effect twice.** If the connection is refused, the request never arrived, so the call moves to the next replica. After a timeout or a 5xx the tool may already have run, so only read-only or idempotent tools move on. Calls to other tools return "outcome unknown" (-32004) instead of risking a double refund. Tollgate reads `readOnlyHint` and `idempotentHint` from each server's tool definitions, and the config can override them. See [When failover is safe](docs/how-tollgate-works.md#when-failover-is-safe).
@@ -32,7 +33,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 cp config/gateway.example.yaml config/gateway.yaml
-docker compose up -d redis         # rate limits and idempotency keys live in Redis
+docker compose up -d redis postgres   # Redis: rate limits, idempotency keys; Postgres: tool pins
 export TOLLGATE_JWT_SECRET=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
 # Windows PowerShell: $env:TOLLGATE_JWT_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
@@ -121,9 +122,20 @@ agents:                     # agent id = the token's "sub"; unlisted agents can 
 ```yaml
 redis_url: "redis://127.0.0.1:6379/0"   # the default
 idempotency_ttl_s: 86400                # how long saved responses are kept (the default)
+postgres_dsn: "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"   # the default
 ```
 
-Upstream names must be unique and must not contain the separator. The secret must be at least 32 bytes, and the gateway refuses to start without one. The gateway also checks Redis at startup and won't start without it. If Redis goes down while it runs, `tools/call` fails closed (-32005): without Redis it can't keep rate limits or idempotency promises.
+Upstream names must be unique and must not contain the separator. The secret must be at least 32 bytes, and the gateway refuses to start without one. The gateway connects to Redis and Postgres at startup and won't start without them. If either goes down while it runs, `tools/call` fails closed (-32005): without them it can't keep rate limits, idempotency promises or pin checks. The Docker Postgres listens on port 5433, so it doesn't clash with a locally installed Postgres on 5432.
+
+### Reviewing a changed tool
+
+```bash
+python -m tollgate.pins list                           # every pin; changed tools show as BLOCKED
+python -m tollgate.pins diff payments refund_order     # approved vs changed definition
+python -m tollgate.pins approve payments refund_order  # accept the change (records who approved)
+```
+
+If the server goes back to the approved definition, the tool is unblocked on the next `tools/list` without an approval.
 
 ### Error codes
 
@@ -134,9 +146,10 @@ Upstream names must be unique and must not contain the separator. The secret mus
 | Over the rate limit | 429 + `Retry-After` | -32003 |
 | No replica reachable (the tool didn't run; safe to retry) | 200 | -32001 |
 | Failed after the request was sent (the tool may have run) | 200 | -32004 |
-| Redis unavailable (fails closed) | 200 | -32005 |
+| Redis or Postgres unavailable (fails closed) | 200 | -32005 |
 | Another request with this `Idempotency-Key` is still running | 200 | -32006 |
 | `Idempotency-Key` already used for a different call | 200 | -32007 |
+| Tool definition changed since it was approved | 200 | -32008 |
 
 ## Tests
 
@@ -146,7 +159,7 @@ pytest
 
 The tests run the gateway and the mock servers in one process, joined by an in-memory HTTP transport, so they need no ports or network. They cover routing, error handling and a down upstream; authentication (expired, wrongly signed, `alg: none` and other bad tokens); tool policy; the circuit breaker, with a fake clock so those tests never sleep; failover with slow, failing and unreachable replicas; rate limiting and idempotency keys (including concurrent retries and a key shared across two gateway instances); and Redis going down. Tests also check what the tool server actually did, for example that a retried refund ran once.
 
-Redis-backed tests use [fakeredis](https://github.com/cunla/fakeredis-py), so `pytest` needs no Docker. `tests/test_redis_integration.py` repeats the key checks against a real Redis when one is running (`docker compose up -d redis`) and skips itself otherwise.
+Redis-backed tests use [fakeredis](https://github.com/cunla/fakeredis-py), and pinning tests use an in-memory pin store, so `pytest` needs no Docker. `tests/test_redis_integration.py` and `tests/test_postgres_integration.py` repeat the key checks against a real Redis and Postgres when they're running (`docker compose up -d redis postgres`) and skip themselves otherwise. The Postgres tests use their own `tollgate_test` database. They also cover two gateways pinning a new tool at the same moment, schema setup when several gateways start together, and the admin commands.
 
 ## Layout
 
@@ -161,6 +174,8 @@ src/tollgate/
   upstream.py   JSON-RPC client for one upstream: replicas, failover, JSON and SSE
   breaker.py    circuit breaker for one replica
   idempotency.py  idempotency keys in Redis
+  pins.py       tool-definition pinning, and the admin commands
+  db.py         Postgres schema and pin store (asyncpg)
   jsonrpc.py    JSON-RPC 2.0 helpers and error codes
   config.py     YAML config, validated with pydantic
 mock_servers/   deterministic mock MCP servers (orders, payments)
@@ -174,11 +189,11 @@ docs/           design notes
 1. **Basic proxy:** registry, JSON-RPC forwarding, mock servers, tests. *(done)*
 2. **Access control:** JWT authentication, per-agent tool policy (also filters `tools/list`), rate limiting. *(done)*
 3. **Reliability:** replicas, circuit breakers, safe failover, idempotency keys, and rate limits shared through Redis. *(done)*
-4. **Integrity and visibility:** tool-definition pinning (hash drift blocks the tool), audit log, OpenTelemetry traces.
+4. **Integrity and visibility:** (a) tool-definition pinning *(done)*; (b) audit log in Postgres; (c) OpenTelemetry traces.
 5. **Benchmarks:** p50/p99 latency overhead, throughput and failover time, plus an experiment that runs agents through Tollgate while a fault injector breaks the tool servers.
 
 Benchmark numbers will be published here only after they have been measured.
 
 ## Stack
 
-Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, Redis (rate limits, idempotency keys), Docker Compose, pytest, fakeredis. Planned: Postgres (audit log, tool pins), OpenTelemetry, Locust or k6.
+Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, Redis (rate limits, idempotency keys), Postgres with asyncpg (tool pins), Docker Compose, pytest, fakeredis. Planned: OpenTelemetry, Locust or k6.

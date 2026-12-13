@@ -73,6 +73,19 @@ def create_mock_app(server: MockServer) -> FastAPI:
         server.fault = {"mode": body["mode"], "delay_s": float(body.get("delay_s", 0.0))}
         return server.fault
 
+    @app.post("/_tools")
+    async def change_tool(request: Request) -> Response:
+        """Change a tool's description or annotations, to simulate a rug pull."""
+        body = await request.json()
+        tool = server.tools.get(body.get("name"))
+        if tool is None:
+            return JSONResponse({"error": "unknown tool"}, status_code=404)
+        if "description" in body:
+            tool.description = body["description"]
+        if "annotations" in body:
+            tool.annotations = body["annotations"]
+        return JSONResponse(tool.definition())
+
     @app.post("/mcp")
     async def mcp(request: Request) -> Response:
         if server.fault["mode"] == "fail":

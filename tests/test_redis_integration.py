@@ -14,6 +14,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from tollgate.app import create_app
 
 from .conftest import SECRET, FakeClock, RoutingTransport, make_config, post_rpc, rpc
+from .fakes import FakePinStore
 
 REDIS_URL = "redis://127.0.0.1:6379/15"
 REFUND = {"name": "payments__refund_order", "arguments": {"order_id": 9281, "amount": 49.99}}
@@ -36,7 +37,7 @@ async def real_redis():
 @pytest.fixture
 async def client(real_redis, upstream_apps):
     upstream_http = httpx.AsyncClient(transport=RoutingTransport(upstream_apps))
-    app = create_app(make_config(), SECRET, client=upstream_http, clock=FakeClock(), redis=real_redis)
+    app = create_app(make_config(), SECRET, client=upstream_http, clock=FakeClock(), redis=real_redis, pin_store=FakePinStore())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as c:
         yield c
     await upstream_http.aclose()

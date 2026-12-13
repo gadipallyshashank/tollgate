@@ -17,6 +17,7 @@ from tollgate.jsonrpc import RATE_LIMITED
 from tollgate.ratelimit import RateLimited, RateLimiter
 
 from .conftest import SECRET, RoutingTransport, make_config, post_rpc
+from .fakes import FakePinStore
 
 LOOKUP = {"name": "orders__lookup_order", "arguments": {"order_id": 9281}}
 
@@ -83,7 +84,7 @@ async def test_limit_is_shared_across_gateway_instances(redis, upstream_apps, cl
     """Two gateways on one Redis: the agent's limit holds across both."""
     upstream_http = httpx.AsyncClient(transport=RoutingTransport(upstream_apps))
     gateways = [httpx.AsyncClient(transport=httpx.ASGITransport(
-        app=create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis)),
+        app=create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis, pin_store=FakePinStore())),
         base_url="http://tollgate") for _ in range(2)]
     statuses = [(await post_rpc(gateways[i % 2], "tools/call", LOOKUP, agent="limited-bot")).status_code
                 for i in range(3)]
