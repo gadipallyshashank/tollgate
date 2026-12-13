@@ -14,6 +14,7 @@ INTERNAL_ERROR = -32603
 UPSTREAM_UNAVAILABLE = -32001
 UNAUTHENTICATED = -32002
 RATE_LIMITED = -32003
+UPSTREAM_OUTCOME_UNKNOWN = -32004  # failed after sending: the tool may have run
 
 
 class RpcError(Exception):

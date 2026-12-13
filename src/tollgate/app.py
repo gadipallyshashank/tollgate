@@ -28,7 +28,7 @@ from .jsonrpc import (
 from .policy import Policy
 from .ratelimit import Clock, RateLimited, RateLimiter
 from .registry import ToolRegistry
-from .upstream import Upstream, UpstreamError, unavailable
+from .upstream import Upstream, UpstreamError, to_rpc_error
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ class Gateway:
     def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock):
         self.config = config
         self.client = client
-        upstreams = [Upstream(u, client, config.protocol_version) for u in config.upstreams]
+        upstreams = [Upstream(u, client, config.protocol_version, clock) for u in config.upstreams]
         self.registry = ToolRegistry(upstreams, config.separator)
         self.auth = Authenticator(jwt_secret, config.auth.issuer, config.auth.audience)
         self.policy = Policy({name: a.allow for name, a in config.agents.items()})
@@ -72,11 +72,12 @@ class Gateway:
             self.limiter.check(agent)  # raises RateLimited
             upstream, tool = self.registry.resolve(name)
             forwarded = {**params, "name": tool}
+            retry_safe = self.registry.is_retry_safe(upstream, tool)
             try:
-                return await upstream.rpc("tools/call", forwarded)
+                return await upstream.rpc("tools/call", forwarded, retry_safe=retry_safe)
             except UpstreamError as exc:
                 log.warning("tools/call %s failed: %s", name, exc)
-                raise unavailable(exc) from exc
+                raise to_rpc_error(exc) from exc
         raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
 
 

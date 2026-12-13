@@ -1,47 +1,100 @@
-"""Client for one upstream MCP server over Streamable HTTP."""
+"""Client for one upstream MCP server (one or more replicas) over Streamable HTTP."""
 
 from __future__ import annotations
 
 import itertools
 import json
-from typing import Any
+import logging
+from typing import Any, Callable
 
 import httpx
 
+from .breaker import CircuitBreaker
 from .config import UpstreamConfig
-from .jsonrpc import UPSTREAM_UNAVAILABLE, RpcError
+from .jsonrpc import UPSTREAM_OUTCOME_UNKNOWN, UPSTREAM_UNAVAILABLE, RpcError
+
+log = logging.getLogger(__name__)
+
+# Only these prove the request never reached the server: no connection was made.
+NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 class UpstreamError(Exception):
-    """The upstream could not be reached or returned an unusable response."""
+    """No usable response from the upstream.
+
+    `maybe_executed` is False only when we know the request never arrived, so
+    the tool did not run. After a timeout or a 5xx it may have run.
+    """
+
+    def __init__(self, message: str, maybe_executed: bool):
+        super().__init__(message)
+        self.maybe_executed = maybe_executed
+
+
+class Replica:
+    def __init__(self, url: str, breaker: CircuitBreaker):
+        self.url = url
+        self.breaker = breaker
 
 
 class Upstream:
-    """Sends JSON-RPC requests to one MCP server.
-
-    Milestone 1 uses only the primary URL. Replica failover and circuit
-    breaking arrive in Milestone 3, so this version is the experiment's baseline.
-    """
+    """Sends JSON-RPC requests to one MCP server, failing over between replicas."""
 
     _ids = itertools.count(1)
 
-    def __init__(self, cfg: UpstreamConfig, client: httpx.AsyncClient, protocol_version: str):
+    def __init__(self, cfg: UpstreamConfig, client: httpx.AsyncClient, protocol_version: str,
+                 clock: Callable[[], float]):
         self.cfg = cfg
         self.name = cfg.name
         self._client = client
         self._protocol_version = protocol_version
+        b = cfg.breaker
+        self.replicas = [Replica(url, CircuitBreaker(b.failure_threshold, b.reset_timeout_s, clock))
+                         for url in cfg.urls]
 
-    async def rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Send a request and return its JSON-RPC `result`.
+    async def rpc(self, method: str, params: dict[str, Any] | None = None,
+                  retry_safe: bool = False) -> dict[str, Any]:
+        """Send a request and return its JSON-RPC `result`, trying replicas in order.
 
-        Raises RpcError if the upstream answered with a JSON-RPC error (passed
-        through to the caller), or UpstreamError if it could not be reached.
+        A replica whose breaker is open is skipped. After a failed connection we
+        always try the next replica, since the request never arrived. After a
+        timeout or 5xx the tool may already have run, so we only try the next
+        replica if the call is `retry_safe` (read-only or idempotent).
+
+        Raises RpcError if a replica answered with a JSON-RPC error (passed
+        through to the caller), or UpstreamError if no replica gave a result.
         """
+        errors: list[str] = []
+        maybe_executed = False
+        for i, replica in enumerate(self.replicas):
+            label = f"{self.name}[{i}]"  # replica index, not URL: errors reach agents
+            if not replica.breaker.allow():
+                errors.append(f"{label}: circuit open")
+                continue
+            try:
+                result = await self._send(replica.url, label, method, params)
+            except UpstreamError as exc:
+                replica.breaker.record_failure()
+                log.warning("%s %s failed on %s: %s", method, self.name, replica.url, exc)
+                errors.append(str(exc))
+                maybe_executed = maybe_executed or exc.maybe_executed
+                if exc.maybe_executed and not retry_safe:
+                    break  # another replica could run a side effect a second time
+                continue
+            except RpcError:
+                replica.breaker.record_success()  # it answered, so it is healthy
+                raise
+            replica.breaker.record_success()
+            if i > 0:
+                log.info("%s %s served by replica %d after failover", method, self.name, i)
+            return result
+        raise UpstreamError("; ".join(errors), maybe_executed)
+
+    async def _send(self, url: str, label: str, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         req_id = next(self._ids)
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
-        url = self.cfg.urls[0]
         try:
             resp = await self._client.post(
                 url,
@@ -52,20 +105,22 @@ class Upstream:
                 },
                 timeout=self.cfg.timeout_s,
             )
-        except httpx.HTTPError as exc:
-            raise UpstreamError(f"{self.name}: {type(exc).__name__}: {exc}") from exc
+        except NOT_DELIVERED as exc:
+            raise UpstreamError(f"{label}: {type(exc).__name__}", maybe_executed=False) from exc
+        except httpx.HTTPError as exc:  # read timeout, dropped connection, ...
+            raise UpstreamError(f"{label}: {type(exc).__name__}", maybe_executed=True) from exc
 
         if resp.status_code >= 500:
-            raise UpstreamError(f"{self.name}: HTTP {resp.status_code}")
+            raise UpstreamError(f"{label}: HTTP {resp.status_code}", maybe_executed=True)
 
         message = _parse_body(resp, req_id)
         if message is None:
-            raise UpstreamError(f"{self.name}: HTTP {resp.status_code} with no JSON-RPC response")
+            raise UpstreamError(f"{label}: HTTP {resp.status_code} with no JSON-RPC response", maybe_executed=True)
         if "error" in message:
             err = message["error"]
             raise RpcError(err.get("code", -32603), err.get("message", "upstream error"), err.get("data"))
         if "result" not in message:
-            raise UpstreamError(f"{self.name}: response has neither result nor error")
+            raise UpstreamError(f"{label}: response has neither result nor error", maybe_executed=True)
         return message["result"]
 
 
@@ -97,5 +152,9 @@ def _parse_sse(text: str, req_id: int) -> dict[str, Any] | None:
     return None
 
 
-def unavailable(exc: UpstreamError) -> RpcError:
+def to_rpc_error(exc: UpstreamError) -> RpcError:
+    if exc.maybe_executed:
+        return RpcError(UPSTREAM_OUTCOME_UNKNOWN,
+                        "upstream failed after the request was sent; the tool may or may not have run",
+                        {"detail": str(exc)})
     return RpcError(UPSTREAM_UNAVAILABLE, "upstream unavailable", {"detail": str(exc)})

@@ -6,7 +6,7 @@ AI agents call tools (refund an order, query a database, send an email) through 
 
 New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through one request and a double-refund example. [MCP gateway comparison](docs/mcp-gateway-comparison.md) covers the existing gateways and the gaps Tollgate targets.
 
-> **Status: Milestone 2 (access control) done.** Failover, idempotency and pinning are designed but not built yet. See [Roadmap](#roadmap).
+> **Status: Milestone 3a (replicas and failover) done.** Idempotency keys (3b) and pinning are designed but not built yet. See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -18,7 +18,9 @@ New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through 
 - **Authentication.** Every `/mcp` request needs a JWT (`Authorization: Bearer ...`), signed with HS256 and checked for signature, expiry, issuer and audience. The token's `sub` claim is the agent id. Missing or invalid tokens get HTTP 401 before the request body is even read.
 - **Per-agent tool policy.** Each agent has an allow list of tool name patterns (`orders__*`). `tools/list` only shows an agent the tools it may use, and a call to any other tool gets the same "Unknown tool" error as a tool that doesn't exist, so agents can't probe for hidden tools. Agents not in the config can use nothing.
 - **Rate limiting.** An optional token bucket per agent (`per_minute`, `burst`) on `tools/call`. Over the limit, the gateway returns HTTP 429 with a `Retry-After` header, and the call never reaches the tool server. Buckets are kept in memory, so each gateway instance enforces the limit separately; they move to Redis in Milestone 3.
-- **Mock servers.** `orders` and `payments` mock MCP servers with deterministic state. The payments mock records every refund it executes, so duplicate side effects can be counted exactly.
+- **Replicas and circuit breakers.** Each upstream can list several replica URLs, tried in order. Each replica has its own circuit breaker: after a number of failures in a row it opens, and calls skip that replica until a trial call after the reset timeout succeeds.
+- **Failover that won't run a side effect twice.** If the connection is refused, the request never arrived, so the call moves to the next replica. After a timeout or a 5xx the tool may already have run, so only read-only or idempotent tools move on. Calls to other tools return "outcome unknown" (-32004) instead of risking a double refund. Tollgate reads `readOnlyHint` and `idempotentHint` from each server's tool definitions, and the config can override them. See [When failover is safe](docs/how-tollgate-works.md#when-failover-is-safe).
+- **Mock servers.** `orders` and `payments` mock MCP servers with deterministic state. The payments mock records every refund it executes, so duplicate side effects can be counted exactly. `POST /_faults` switches a mock between `ok`, `fail` (HTTP 503) and `slow` (does the work, then answers late), for testing failover.
 
 ## Quickstart
 
@@ -83,11 +85,13 @@ protocol_version: "2026-07-28"
 separator: "__"
 upstreams:
   - name: orders
-    urls: ["http://127.0.0.1:9001/mcp"]
+    urls: ["http://127.0.0.1:9001/mcp", "http://127.0.0.1:9011/mcp"]   # replicas, tried in order
     timeout_s: 5
   - name: payments
-    urls: ["http://127.0.0.1:9002/mcp"]   # extra URLs become replicas in Milestone 3
+    urls: ["http://127.0.0.1:9002/mcp", "http://127.0.0.1:9012/mcp"]
     timeout_s: 5
+    breaker: { failure_threshold: 5, reset_timeout_s: 10 }   # these are the defaults
+    retry_safe: { refund_order: false }   # optional: override the server's hints per tool
 
 auth:                       # expected JWT claims; the secret comes from TOLLGATE_JWT_SECRET
   issuer: tollgate-dev
@@ -101,7 +105,7 @@ agents:                     # agent id = the token's "sub"; unlisted agents can 
     allow: ["orders__*"]    # no rate_limit: not limited
 ```
 
-Upstream names must be unique and must not contain the separator. Only the first URL is used until replica failover lands. The secret must be at least 32 bytes, and the gateway refuses to start without one.
+Upstream names must be unique and must not contain the separator. The secret must be at least 32 bytes, and the gateway refuses to start without one.
 
 ### Error codes
 
@@ -110,7 +114,8 @@ Upstream names must be unique and must not contain the separator. Only the first
 | Missing or invalid token | 401 | -32002 |
 | Tool not allowed, or doesn't exist | 200 | -32602 (Unknown tool) |
 | Over the rate limit | 429 + `Retry-After` | -32003 |
-| Tool server unreachable | 200 | -32001 |
+| No replica reachable (the tool didn't run; safe to retry) | 200 | -32001 |
+| Failed after the request was sent (the tool may have run) | 200 | -32004 |
 
 ## Tests
 
@@ -118,7 +123,7 @@ Upstream names must be unique and must not contain the separator. Only the first
 pytest
 ```
 
-The tests run the gateway and the mock servers in one process, joined by an in-memory HTTP transport, so they need no ports or network. They cover routing, error handling and a down upstream; authentication (expired, wrongly signed, `alg: none` and other bad tokens); tool policy; and rate limiting, using a fake clock so no test sleeps. Tests also check that refused calls never reach the tool server.
+The tests run the gateway and the mock servers in one process, joined by an in-memory HTTP transport, so they need no ports or network. They cover routing, error handling and a down upstream; authentication (expired, wrongly signed, `alg: none` and other bad tokens); tool policy; rate limiting and the circuit breaker, using a fake clock so no test sleeps; and failover with slow, failing and unreachable replicas. Tests also check that refused calls never reach the tool server.
 
 ## Layout
 
@@ -130,7 +135,8 @@ src/tollgate/
   ratelimit.py  per-agent token buckets
   tokens.py     makes test tokens (python -m tollgate.tokens <agent>)
   registry.py   merges tools from all upstreams, resolves namespaced names
-  upstream.py   JSON-RPC client for one upstream (JSON and SSE responses)
+  upstream.py   JSON-RPC client for one upstream: replicas, failover, JSON and SSE
+  breaker.py    circuit breaker for one replica
   jsonrpc.py    JSON-RPC 2.0 helpers and error codes
   config.py     YAML config, validated with pydantic
 mock_servers/   deterministic mock MCP servers (orders, payments)
@@ -143,7 +149,7 @@ docs/           design notes
 
 1. **Basic proxy:** registry, JSON-RPC forwarding, mock servers, tests. *(done)*
 2. **Access control:** JWT authentication, per-agent tool policy (also filters `tools/list`), rate limiting. *(done)*
-3. **Reliability:** replicas, circuit breakers, failover, idempotency keys, and rate-limit buckets moved to Redis.
+3. **Reliability:** (a) replicas, circuit breakers, failover *(done)*; (b) idempotency keys, and rate-limit buckets moved to Redis.
 4. **Integrity and visibility:** tool-definition pinning (hash drift blocks the tool), audit log, OpenTelemetry traces.
 5. **Benchmarks:** p50/p99 latency overhead, throughput and failover time, plus an experiment that runs agents through Tollgate while a fault injector breaks the tool servers.
 

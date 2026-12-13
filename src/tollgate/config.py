@@ -8,12 +8,23 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 
+class BreakerConfig(BaseModel):
+    failure_threshold: int = Field(default=5, ge=1, description="Failures in a row that open the breaker.")
+    reset_timeout_s: float = Field(default=10.0, gt=0, description="How long it stays open before a trial call.")
+
+
 class UpstreamConfig(BaseModel):
     """One MCP server (or group of replicas) behind the gateway."""
 
     name: str = Field(description="Namespace prefixed to this server's tool names.")
-    urls: list[str] = Field(min_length=1, description="Streamable HTTP endpoints; the first is primary.")
+    urls: list[str] = Field(min_length=1, description="Replicas, tried in order; the first is primary.")
     timeout_s: float = Field(default=10.0, gt=0)
+    breaker: BreakerConfig = Field(default_factory=BreakerConfig)
+    retry_safe: dict[str, bool] = Field(
+        default_factory=dict,
+        description="Per-tool override of the server's readOnlyHint/idempotentHint: may a call that "
+                    "timed out be sent to another replica?",
+    )
 
 
 class AuthConfig(BaseModel):

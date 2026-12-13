@@ -7,6 +7,7 @@ duplicate side effects are counted later.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -23,9 +24,13 @@ class Tool:
     description: str
     input_schema: dict[str, Any]
     handler: Handler
+    annotations: dict[str, Any] | None = None
 
     def definition(self) -> dict[str, Any]:
-        return {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
+        d = {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
+        if self.annotations:
+            d["annotations"] = self.annotations
+        return d
 
 
 @dataclass
@@ -33,6 +38,12 @@ class MockServer:
     name: str
     tools: dict[str, Tool] = field(default_factory=dict)
     state: dict[str, Any] = field(default_factory=dict)
+    # Fault injection, set with POST /_faults:
+    #   ok    normal
+    #   fail  answer every request with HTTP 503, without running anything
+    #   slow  run the request, then wait `delay_s` before answering, so a
+    #         gateway timeout hits after the side effect already happened
+    fault: dict[str, Any] = field(default_factory=lambda: {"mode": "ok", "delay_s": 0.0})
 
     def add(self, tool: Tool) -> None:
         self.tools[tool.name] = tool
@@ -54,8 +65,18 @@ def create_mock_app(server: MockServer) -> FastAPI:
     async def get_state() -> dict[str, Any]:
         return server.state
 
+    @app.post("/_faults")
+    async def set_faults(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        if body.get("mode") not in ("ok", "fail", "slow"):
+            return JSONResponse({"error": "mode must be ok, fail or slow"}, status_code=400)
+        server.fault = {"mode": body["mode"], "delay_s": float(body.get("delay_s", 0.0))}
+        return server.fault
+
     @app.post("/mcp")
     async def mcp(request: Request) -> Response:
+        if server.fault["mode"] == "fail":
+            return Response(status_code=503)
         body = await request.json()
         req_id = body.get("id")
         if req_id is None:
@@ -73,6 +94,8 @@ def create_mock_app(server: MockServer) -> FastAPI:
             result = tool.handler(params.get("arguments") or {})
         else:
             return rpc_error(req_id, -32601, f"Method not found: {method}")
+        if server.fault["mode"] == "slow":
+            await asyncio.sleep(server.fault["delay_s"])  # the work is already done
         return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": result})
 
     return app
@@ -100,6 +123,7 @@ def orders_server() -> MockServer:
         "Look up an order by id.",
         {"type": "object", "properties": {"order_id": {"type": "integer"}}, "required": ["order_id"]},
         lookup_order,
+        annotations={"readOnlyHint": True},
     ))
     return srv
 
