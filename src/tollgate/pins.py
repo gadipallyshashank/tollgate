@@ -87,7 +87,7 @@ def main() -> None:
     import getpass
 
     from .config import load_config
-    from .db import PostgresPinStore
+    from .db import Database, PostgresPinStore
 
     parser = argparse.ArgumentParser(prog="python -m tollgate.pins")
     parser.add_argument("--config", default="config/gateway.yaml")
@@ -100,8 +100,9 @@ def main() -> None:
     args = parser.parse_args()
 
     async def run() -> int:
-        store = PostgresPinStore(load_config(args.config).postgres_dsn)
-        await store.start()
+        db = Database(load_config(args.config).postgres_dsn)
+        await db.start()
+        store = PostgresPinStore(db)
         try:
             if args.command == "list":
                 for row in await store.list_all():
@@ -122,7 +123,7 @@ def main() -> None:
             print(f"approved the new definition of {args.upstream}__{args.tool}")
             return 0
         finally:
-            await store.close()
+            await db.close()
 
     raise SystemExit(asyncio.run(run()))
 

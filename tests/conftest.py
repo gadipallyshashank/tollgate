@@ -15,7 +15,7 @@ from fakeredis import aioredis
 from mock_servers.server import create_mock_app, orders_server, payments_server
 from tollgate.app import create_app
 from tollgate.config import GatewayConfig
-from .fakes import FakePinStore
+from .fakes import FakeAuditSink, FakePinStore
 from tollgate.tokens import mint
 
 SECRET = "test-secret-that-is-at-least-32-bytes-long"
@@ -42,8 +42,9 @@ class RoutingTransport(httpx.AsyncBaseTransport):
         self.requests[host] += 1
         timeout = request.extensions.get("timeout", {}).get("read")
         try:
-            return await asyncio.wait_for(transport.handle_async_request(request), timeout)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(timeout):  # not wait_for: see the note in tollgate/audit.py
+                return await transport.handle_async_request(request)
+        except TimeoutError:
             raise httpx.ReadTimeout("read timed out", request=request) from None
 
 
@@ -108,7 +109,7 @@ async def redis():
 @pytest.fixture
 async def gateway_client(upstream_apps, clock, redis):
     upstream_http = httpx.AsyncClient(transport=RoutingTransport(upstream_apps))
-    app = create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis, pin_store=FakePinStore())
+    app = create_app(make_config(), SECRET, client=upstream_http, clock=clock, redis=redis, pin_store=FakePinStore(), audit_sink=FakeAuditSink())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as client:
         yield client
     await upstream_http.aclose()

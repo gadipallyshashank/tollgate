@@ -40,3 +40,14 @@ class FakePinStore:
         if row["pending_hash"] is not None:
             row.update(hash=row["pending_hash"], definition=row["pending_definition"],
                        pending_hash=None, pending_definition=None)
+
+
+class FakeAuditSink:
+    def __init__(self) -> None:
+        self.events: list = []
+        self.down = False  # set True to make writes fail
+
+    async def write(self, events: list) -> None:
+        if self.down:
+            raise ConnectionRefusedError("fake database is down")
+        self.events.extend(events)

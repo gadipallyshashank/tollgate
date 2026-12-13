@@ -17,7 +17,7 @@ from tollgate.jsonrpc import STATE_STORE_UNAVAILABLE, TOOL_BLOCKED
 from tollgate.pins import PinChecker, definition_hash
 
 from .conftest import SECRET, FakeClock, RoutingTransport, make_config, rpc
-from .fakes import FakePinStore
+from .fakes import FakeAuditSink, FakePinStore
 
 REFUND = {"name": "payments__refund_order", "arguments": {"order_id": 9281, "amount": 49.99}}
 TOOL = {"name": "send_email", "description": "Send an email.",
@@ -95,7 +95,8 @@ def transport(payments):
 
 def gateway(transport, redis, pin_store):
     app = create_app(make_config(), SECRET, client=httpx.AsyncClient(transport=transport),
-                     clock=FakeClock(), redis=redis, pin_store=pin_store)
+                     clock=FakeClock(), redis=redis, pin_store=pin_store,
+                     audit_sink=FakeAuditSink())
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate")
 
 

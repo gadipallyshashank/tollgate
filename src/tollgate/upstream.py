@@ -53,8 +53,9 @@ class Upstream:
                          for url in cfg.urls]
 
     async def rpc(self, method: str, params: dict[str, Any] | None = None,
-                  retry_safe: bool = False) -> dict[str, Any]:
-        """Send a request and return its JSON-RPC `result`, trying replicas in order.
+                  retry_safe: bool = False) -> tuple[dict[str, Any], int]:
+        """Send a request, trying replicas in order. Returns (JSON-RPC `result`,
+        index of the replica that served it).
 
         A replica whose breaker is open is skipped. After a failed connection we
         always try the next replica, since the request never arrived. After a
@@ -87,7 +88,7 @@ class Upstream:
             replica.breaker.record_success()
             if i > 0:
                 log.info("%s %s served by replica %d after failover", method, self.name, i)
-            return result
+            return result, i
         raise UpstreamError("; ".join(errors), maybe_executed)
 
     async def _send(self, url: str, label: str, method: str, params: dict[str, Any] | None) -> dict[str, Any]:

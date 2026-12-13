@@ -1,4 +1,4 @@
-"""Postgres: the schema and the pin store. Plain SQL with asyncpg."""
+"""Postgres: the schema, the pin store and the audit log. Plain SQL with asyncpg."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import Any
 
 import asyncpg
 
+from .audit import AuditEvent
 from .pins import Pin
 
 # Errors that mean "the database can't be reached or used right now".
@@ -25,6 +26,25 @@ CREATE TABLE IF NOT EXISTS tool_pins (
     approved_by         text        NOT NULL DEFAULT 'first use',
     PRIMARY KEY (upstream, tool)
 );
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id               bigserial   PRIMARY KEY,
+    ts               timestamptz NOT NULL,
+    request_id       uuid        NOT NULL,
+    agent            text,
+    method           text,
+    tool             text,
+    arguments        jsonb,
+    idempotency_key  text,
+    outcome          text        NOT NULL,
+    error_code       integer,
+    upstream         text,
+    replica          integer,
+    latency_ms       double precision NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_log_ts       ON audit_log (ts);
+CREATE INDEX IF NOT EXISTS audit_log_agent_ts ON audit_log (agent, ts);
+CREATE INDEX IF NOT EXISTS audit_log_tool_ts  ON audit_log (tool, ts);
 """
 
 SCHEMA_LOCK_ID = 7_311_712  # any fixed number: serializes schema setup across gateways
@@ -45,7 +65,9 @@ async def create_pool(dsn: str) -> asyncpg.Pool:
     return pool
 
 
-class PostgresPinStore:
+class Database:
+    """One connection pool, shared by the pin store and the audit log."""
+
     def __init__(self, dsn: str):
         self._dsn = dsn
         self._pool: asyncpg.Pool | None = None
@@ -60,8 +82,17 @@ class PostgresPinStore:
     @property
     def pool(self) -> asyncpg.Pool:
         if self._pool is None:
-            raise RuntimeError("PostgresPinStore.start() was not called")
+            raise RuntimeError("Database.start() was not called")
         return self._pool
+
+
+class PostgresPinStore:
+    def __init__(self, db: Database):
+        self._db = db
+
+    @property
+    def pool(self) -> asyncpg.Pool:
+        return self._db.pool
 
     async def add_new(self, upstream: str, tools: list[tuple[str, str, dict[str, Any]]]) -> None:
         await self.pool.executemany(
@@ -101,4 +132,18 @@ class PostgresPinStore:
             "pending_hash = NULL, pending_definition = NULL, approved_at = now(), approved_by = $3 "
             "WHERE upstream = $1 AND tool = $2 AND pending_hash IS NOT NULL",
             upstream, tool, approved_by,
+        )
+
+
+class PostgresAuditSink:
+    def __init__(self, db: Database):
+        self._db = db
+
+    async def write(self, events: list[AuditEvent]) -> None:
+        await self._db.pool.executemany(
+            "INSERT INTO audit_log (ts, request_id, agent, method, tool, arguments, idempotency_key, "
+            "outcome, error_code, upstream, replica, latency_ms) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            [(e.ts, e.request_id, e.agent, e.method, e.tool, e.arguments, e.idempotency_key,
+              e.outcome, e.error_code, e.upstream, e.replica, e.latency_ms) for e in events],
         )

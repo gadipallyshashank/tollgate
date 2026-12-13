@@ -110,7 +110,7 @@ Results will be published here once they have been measured.
 
 ## What exists today
 
-Milestones 1 to 3, and 4a:
+Milestones 1 to 3, 4a and 4b:
 
 - One `/mcp` endpoint that merges the tools of every configured server under namespaced names (`tools/list`) and routes each `tools/call` to the right server.
 - If one server is down, the others' tools are still listed, and the down server is named in `_meta`.
@@ -118,6 +118,7 @@ Milestones 1 to 3, and 4a:
 - **Steps 1–3 of the table:** JWT authentication, per-agent tool allow lists (which also filter `tools/list`), and per-agent rate limiting. Argument limits such as "refunds up to $100" are not built yet. A refused tool call returns "Unknown tool" rather than a "not permitted" error, so an agent can't tell a hidden tool from a missing one. Rate-limit buckets are kept in Redis, so the limit holds across every gateway instance.
 - **Step 4 of the table:** idempotency keys in Redis. A retry with the same key gets the saved response, even through another gateway instance. A call whose outcome is unknown is saved as an error, so a retry can't run it twice. A call that certainly never arrived is released, so a retry can run it.
 - **Step 5 of the table:** tool-definition pinning in Postgres. A tool is pinned the first time Tollgate sees it. A changed definition is hidden and blocked until an admin approves it, with `python -m tollgate.pins diff` to see what changed.
+- **Step 7 of the table (audit):** one row per request in Postgres, with the agent, tool, arguments, outcome, the replica that served it and latency, written in batches off the request path. This is what answers "why did the bot refund $49.99?" in one query.
 - **Step 6 of the table:** replicas, a circuit breaker per replica, and failover that follows the rules in [When failover is safe](#when-failover-is-safe).
 
-Step 7 (audit log, tracing) is planned for Milestones 4b and 4c. See the milestone list in the [README](../README.md#roadmap).
+Tracing (the rest of step 7) is planned for Milestone 4c. See the milestone list in the [README](../README.md#roadmap).

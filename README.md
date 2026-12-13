@@ -6,7 +6,7 @@ AI agents call tools (refund an order, query a database, send an email) through 
 
 New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through one request and a double-refund example. [MCP gateway comparison](docs/mcp-gateway-comparison.md) covers the existing gateways and the gaps Tollgate targets.
 
-> **Status: Milestone 4a (tool-definition pinning) done.** The audit log and tracing (4b, 4c) are designed but not built yet. See [Roadmap](#roadmap).
+> **Status: Milestone 4b (audit log) done.** Tracing (4c) is designed but not built yet. See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -19,6 +19,7 @@ New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through 
 - **Per-agent tool policy.** Each agent has an allow list of tool name patterns (`orders__*`). `tools/list` only shows an agent the tools it may use, and a call to any other tool gets the same "Unknown tool" error as a tool that doesn't exist, so agents can't probe for hidden tools. Agents not in the config can use nothing.
 - **Rate limiting.** An optional token bucket per agent (`per_minute`, `burst`) on `tools/call`. Over the limit, the gateway returns HTTP 429 with a `Retry-After` header, and the call never reaches the tool server. Buckets live in Redis and are updated by one Lua script, so the limit holds across every gateway instance and two instances can't both take the last token.
 - **Tool-definition pinning.** Each tool's definition (description, schemas and annotations) is hashed and pinned in Postgres the first time Tollgate sees it. If a server later changes a tool, the gateway hides the tool from `tools/list`, refuses calls to it (-32008), and logs an alert, until an admin reviews and approves the change. This stops tool poisoning and "rug pulls". Annotations are pinned too: otherwise a server could flip `readOnlyHint` on a refund tool and make the gateway fail over (re-run) timed-out refunds. A call is only forwarded for a tool the gateway has listed and checked; on its first call to a server, the gateway lists that server first.
+- **Audit log.** Every `/mcp` request becomes one row in Postgres: time, request ID, agent, tool, arguments, idempotency key, outcome, error code, upstream, the replica that served it, and latency. Outcomes record the real reason, e.g. `denied` for a policy refusal even though the agent was told "Unknown tool", and `replayed` for an idempotent retry. Each response carries the request ID in an `X-Request-Id` header. Rows are queued in memory and written in batches by a background task, so the database is never on a tool call's path. If Postgres is down, audit rows are dropped and counted, and tool calls keep working.
 - **Idempotency keys.** Send `Idempotency-Key: <key>` with a `tools/call`, and a retry with the same key gets the saved response instead of running the tool again, even through a different gateway instance. The key is claimed with Redis `SET NX`, so two requests racing with one key can't both run it. If the call may have run but the outcome is unknown (a timeout), that error is saved too, so a retry can't run it a second time. If the call certainly never arrived, the key is released and a retry can run it. Reusing a key for different arguments is refused. Keys are scoped per agent and kept for 24 hours.
 - **Replicas and circuit breakers.** Each upstream can list several replica URLs, tried in order. Each replica has its own circuit breaker: after a number of failures in a row it opens, and calls skip that replica until a trial call after the reset timeout succeeds.
 - **Failover that won't run a side effect twice.** If the connection is refused, the request never arrived, so the call moves to the next replica. After a timeout or a 5xx the tool may already have run, so only read-only or idempotent tools move on. Calls to other tools return "outcome unknown" (-32004) instead of risking a double refund. Tollgate reads `readOnlyHint` and `idempotentHint` from each server's tool definitions, and the config can override them. See [When failover is safe](docs/how-tollgate-works.md#when-failover-is-safe).
@@ -33,7 +34,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 cp config/gateway.example.yaml config/gateway.yaml
-docker compose up -d redis postgres   # Redis: rate limits, idempotency keys; Postgres: tool pins
+docker compose up -d redis postgres   # Redis: rate limits, idempotency keys; Postgres: tool pins, audit log
 export TOLLGATE_JWT_SECRET=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
 # Windows PowerShell: $env:TOLLGATE_JWT_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
@@ -137,6 +138,22 @@ python -m tollgate.pins approve payments refund_order  # accept the change (reco
 
 If the server goes back to the approved definition, the tool is unblocked on the next `tools/list` without an approval.
 
+### Querying the audit log
+
+```sql
+-- Why did the bot refund order 9281?
+SELECT ts, agent, arguments, outcome, replica
+FROM audit_log
+WHERE tool = 'payments__refund_order' AND arguments->>'order_id' = '9281';
+
+-- What was refused in the last hour, and why?
+SELECT agent, tool, outcome, count(*) FROM audit_log
+WHERE ts > now() - interval '1 hour' AND outcome NOT IN ('ok', 'tool_error', 'replayed')
+GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+```
+
+Outcomes: `ok`, `tool_error`, `replayed`, `denied`, `rate_limited`, `blocked`, `outcome_unknown`, `unavailable`, `store_unavailable`, `idempotency_conflict`, `unauthenticated`, `invalid_request`, `notification`, `error`, `internal_error`. Requests that fail authentication are recorded without reading their body, so they have no agent or tool. Arguments are stored in full; redacting sensitive fields per tool isn't built yet.
+
 ### Error codes
 
 | Situation | HTTP | JSON-RPC code |
@@ -159,7 +176,7 @@ pytest
 
 The tests run the gateway and the mock servers in one process, joined by an in-memory HTTP transport, so they need no ports or network. They cover routing, error handling and a down upstream; authentication (expired, wrongly signed, `alg: none` and other bad tokens); tool policy; the circuit breaker, with a fake clock so those tests never sleep; failover with slow, failing and unreachable replicas; rate limiting and idempotency keys (including concurrent retries and a key shared across two gateway instances); and Redis going down. Tests also check what the tool server actually did, for example that a retried refund ran once.
 
-Redis-backed tests use [fakeredis](https://github.com/cunla/fakeredis-py), and pinning tests use an in-memory pin store, so `pytest` needs no Docker. `tests/test_redis_integration.py` and `tests/test_postgres_integration.py` repeat the key checks against a real Redis and Postgres when they're running (`docker compose up -d redis postgres`) and skip themselves otherwise. The Postgres tests use their own `tollgate_test` database. They also cover two gateways pinning a new tool at the same moment, schema setup when several gateways start together, and the admin commands.
+Redis-backed tests use [fakeredis](https://github.com/cunla/fakeredis-py), and pinning tests use an in-memory pin store, so `pytest` needs no Docker. `tests/test_redis_integration.py` and `tests/test_postgres_integration.py` repeat the key checks against a real Redis and Postgres when they're running (`docker compose up -d redis postgres`) and skip themselves otherwise. The Postgres tests use their own `tollgate_test` database. They also cover two gateways pinning a new tool at the same moment, schema setup when several gateways start together, the admin commands, and audit rows answering a real query.
 
 ## Layout
 
@@ -175,7 +192,8 @@ src/tollgate/
   breaker.py    circuit breaker for one replica
   idempotency.py  idempotency keys in Redis
   pins.py       tool-definition pinning, and the admin commands
-  db.py         Postgres schema and pin store (asyncpg)
+  audit.py      audit events and the batching writer
+  db.py         Postgres: schema, pin store, audit sink (asyncpg)
   jsonrpc.py    JSON-RPC 2.0 helpers and error codes
   config.py     YAML config, validated with pydantic
 mock_servers/   deterministic mock MCP servers (orders, payments)
@@ -189,11 +207,11 @@ docs/           design notes
 1. **Basic proxy:** registry, JSON-RPC forwarding, mock servers, tests. *(done)*
 2. **Access control:** JWT authentication, per-agent tool policy (also filters `tools/list`), rate limiting. *(done)*
 3. **Reliability:** replicas, circuit breakers, safe failover, idempotency keys, and rate limits shared through Redis. *(done)*
-4. **Integrity and visibility:** (a) tool-definition pinning *(done)*; (b) audit log in Postgres; (c) OpenTelemetry traces.
+4. **Integrity and visibility:** (a) tool-definition pinning *(done)*; (b) audit log in Postgres *(done)*; (c) OpenTelemetry traces.
 5. **Benchmarks:** p50/p99 latency overhead, throughput and failover time, plus an experiment that runs agents through Tollgate while a fault injector breaks the tool servers.
 
 Benchmark numbers will be published here only after they have been measured.
 
 ## Stack
 
-Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, Redis (rate limits, idempotency keys), Postgres with asyncpg (tool pins), Docker Compose, pytest, fakeredis. Planned: OpenTelemetry, Locust or k6.
+Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, Redis (rate limits, idempotency keys), Postgres with asyncpg (tool pins, audit log), Docker Compose, pytest, fakeredis. Planned: OpenTelemetry, Locust or k6.

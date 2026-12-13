@@ -14,7 +14,8 @@ import sys
 import asyncpg
 import pytest
 
-from tollgate.db import PostgresPinStore
+from tollgate.audit import AuditEvent
+from tollgate.db import Database, PostgresAuditSink, PostgresPinStore
 from tollgate.pins import PinChecker
 
 ADMIN_DSN = "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"
@@ -33,12 +34,12 @@ async def store():
         await admin.execute("CREATE DATABASE tollgate_test")
     await admin.close()
 
-    s = PostgresPinStore(TEST_DSN)
-    await s.start()
-    await s.pool.execute("TRUNCATE tool_pins")
-    yield s
-    await s.pool.execute("TRUNCATE tool_pins")
-    await s.close()
+    db = Database(TEST_DSN)
+    await db.start()
+    await db.pool.execute("TRUNCATE tool_pins, audit_log")
+    yield PostgresPinStore(db)
+    await db.pool.execute("TRUNCATE tool_pins, audit_log")
+    await db.close()
 
 
 async def test_pin_drift_and_approve(store):
@@ -57,26 +58,27 @@ async def test_pin_drift_and_approve(store):
 
 
 async def test_two_gateways_pinning_at_once_agree(store):
-    other = PostgresPinStore(TEST_DSN)
-    await other.start()
+    other_db = Database(TEST_DSN)  # a second gateway's own pool
+    await other_db.start()
     try:
         # Two gateways see different definitions of a brand-new tool at the same
         # moment: exactly one pin wins, and the other definition is blocked.
         results = await asyncio.gather(PinChecker(store).check("mail", [TOOL]),
-                                       PinChecker(other).check("mail", [POISONED]))
+                                       PinChecker(PostgresPinStore(other_db)).check("mail", [POISONED]))
         assert sorted(len(r) for r in results) == [0, 1]
         assert len(await store.list_all()) == 1
     finally:
-        await other.close()
+        await other_db.close()
 
 
 async def test_schema_setup_is_safe_when_gateways_start_together(store):
-    await store.pool.execute("DROP TABLE tool_pins")
-    stores = [PostgresPinStore(TEST_DSN) for _ in range(3)]
-    await asyncio.gather(*(s.start() for s in stores))  # without the advisory lock this can fail
-    for s in stores:
-        await s.close()
+    await store.pool.execute("DROP TABLE tool_pins, audit_log")
+    dbs = [Database(TEST_DSN) for _ in range(3)]
+    await asyncio.gather(*(d.start() for d in dbs))  # without the advisory lock this can fail
+    for d in dbs:
+        await d.close()
     assert await store.pool.fetchval("SELECT count(*) FROM tool_pins") == 0
+    assert await store.pool.fetchval("SELECT count(*) FROM audit_log") == 0
 
 
 async def test_admin_commands(store, tmp_path):
@@ -99,3 +101,22 @@ async def test_admin_commands(store, tmp_path):
     assert pins("approve", "mail", "send_email").returncode == 0
     assert "BLOCKED" not in pins("list").stdout
     assert pins("diff", "mail", "send_email").returncode == 1  # nothing waiting any more
+
+
+async def test_audit_rows_answer_why_did_the_bot_refund(store):
+    db = store._db
+    sink = PostgresAuditSink(db)
+    await sink.write([
+        AuditEvent(agent="support-bot", method="tools/call", tool="payments__refund_order",
+                   arguments={"order_id": 9281, "amount": 49.99}, outcome="ok", upstream="payments",
+                   replica=1, latency_ms=12.5),
+        AuditEvent(agent="support-bot", method="tools/call", tool="payments__refund_order",
+                   arguments={"order_id": 9282, "amount": 10}, outcome="ok", upstream="payments",
+                   replica=0, latency_ms=8.0),
+        AuditEvent(method="tools/list", outcome="unauthenticated", latency_ms=0.3),
+    ])
+    rows = await db.pool.fetch(
+        "SELECT agent, arguments, replica FROM audit_log "
+        "WHERE tool = 'payments__refund_order' AND arguments->>'order_id' = '9281'")
+    assert [(r["agent"], r["arguments"]["amount"], r["replica"]) for r in rows] == [("support-bot", 49.99, 1)]
+    assert await db.pool.fetchval("SELECT count(*) FROM audit_log WHERE agent IS NULL") == 1

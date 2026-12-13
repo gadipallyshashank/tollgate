@@ -16,11 +16,14 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from . import __version__
+from .audit import AuditEvent, AuditLog, AuditSink, outcome_for_error
 from .auth import AuthError, Authenticator
 from .breaker import Clock
 from .config import GatewayConfig
-from .db import DB_ERRORS, PostgresPinStore
+from .db import DB_ERRORS, Database, PostgresAuditSink, PostgresPinStore
+from .idempotency import IdempotencyStore, fingerprint, replay
 from .jsonrpc import (
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
@@ -31,7 +34,6 @@ from .jsonrpc import (
     error_response,
     result_response,
 )
-from .idempotency import IdempotencyStore, fingerprint, replay
 from .pins import PinChecker, PinStore
 from .policy import Policy
 from .ratelimit import RateLimited, RateLimiter
@@ -46,7 +48,7 @@ MAX_IDEMPOTENCY_KEY_LEN = 255
 
 class Gateway:
     def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock,
-                 redis: Redis, pin_store: PinStore):
+                 redis: Redis, pin_store: PinStore, audit_sink: AuditSink):
         self.config = config
         self.client = client
         upstreams = [Upstream(u, client, config.protocol_version, clock) for u in config.upstreams]
@@ -56,8 +58,10 @@ class Gateway:
         limits = {name: a.rate_limit for name, a in config.agents.items() if a.rate_limit}
         self.limiter = RateLimiter(redis, limits)
         self.idempotency = IdempotencyStore(redis, config.idempotency_ttl_s)
+        self.audit = AuditLog(audit_sink)
 
-    async def handle(self, agent: str, method: str, params: dict[str, Any], idem_key: str | None = None) -> Any:
+    async def handle(self, agent: str, method: str, params: dict[str, Any], idem_key: str | None,
+                     event: AuditEvent) -> Any:
         if method == "ping":
             return {}
         if method == "initialize":
@@ -74,25 +78,28 @@ class Gateway:
                 result["_meta"] = {"tollgate/unavailableUpstreams": failed}
             return result
         if method == "tools/call":
-            return await self.call_tool(agent, params, idem_key)
+            return await self.call_tool(agent, params, idem_key, event)
         raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
 
-    async def call_tool(self, agent: str, params: dict[str, Any], idem_key: str | None) -> Any:
+    async def call_tool(self, agent: str, params: dict[str, Any], idem_key: str | None,
+                        event: AuditEvent) -> Any:
         name = params.get("name")
         if not isinstance(name, str):
             raise RpcError(INVALID_PARAMS, "tools/call requires a string 'name'")
+        event.tool, event.arguments, event.idempotency_key = name, params.get("arguments"), idem_key
         if not self.policy.is_allowed(agent, name):
             # Same error as a tool that doesn't exist, so agents can't probe
-            # for hidden tools. The real reason goes to the log.
-            log.warning("agent %s denied %s by policy", agent, name)
+            # for hidden tools. The audit log records the real reason.
+            event.outcome = "denied"
             raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
         await self.limiter.check(agent)  # raises RateLimited
         upstream, tool = self.registry.resolve(name)
+        event.upstream = upstream.name
         await self.registry.check_callable(upstream, tool)  # listed, and its pin matches
 
         if idem_key is None:
             try:
-                return await self._forward(upstream, tool, params)
+                return await self._forward(upstream, tool, params, event)
             except UpstreamError as exc:
                 raise to_rpc_error(exc) from exc
 
@@ -101,10 +108,11 @@ class Gateway:
         saved = await self.idempotency.claim(agent, idem_key, fp, lock_ttl_s)
         if saved is not None:
             log.info("agent %s: replayed saved response for Idempotency-Key %s", agent, idem_key)
+            event.outcome = "replayed"
             return replay(saved)
 
         try:
-            result = await self._forward(upstream, tool, params)
+            result = await self._forward(upstream, tool, params, event)
         except UpstreamError as exc:
             err = to_rpc_error(exc)
             if exc.maybe_executed:  # may have run: never let a retry run it again
@@ -118,13 +126,14 @@ class Gateway:
         await self.idempotency.save(agent, idem_key, fp, {"result": result})
         return result
 
-    async def _forward(self, upstream: Upstream, tool: str, params: dict[str, Any]) -> Any:
+    async def _forward(self, upstream: Upstream, tool: str, params: dict[str, Any], event: AuditEvent) -> Any:
         retry_safe = self.registry.is_retry_safe(upstream, tool)
         try:
-            return await upstream.rpc("tools/call", {**params, "name": tool}, retry_safe=retry_safe)
+            result, event.replica = await upstream.rpc("tools/call", {**params, "name": tool}, retry_safe=retry_safe)
         except UpstreamError as exc:
             log.warning("tools/call %s__%s failed: %s", upstream.name, tool, exc)
             raise
+        return result
 
 
 def create_app(
@@ -134,6 +143,7 @@ def create_app(
     clock: Clock = time.monotonic,
     redis: Redis | None = None,
     pin_store: PinStore | None = None,
+    audit_sink: AuditSink | None = None,
 ) -> FastAPI:
     """Build the app. Tests pass in their own client, clock and stores;
     otherwise the real ones are created from the config."""
@@ -141,24 +151,26 @@ def create_app(
     http = client or httpx.AsyncClient(limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
     owns_redis = redis is None
     store = redis or Redis.from_url(config.redis_url)
-    owns_pins = pin_store is None
-    pins = pin_store or PostgresPinStore(config.postgres_dsn)
-    gateway = Gateway(config, http, jwt_secret, clock, store, pins)
+    db = Database(config.postgres_dsn) if pin_store is None or audit_sink is None else None
+    pins = pin_store or PostgresPinStore(db)
+    sink = audit_sink or PostgresAuditSink(db)
+    gateway = Gateway(config, http, jwt_secret, clock, store, pins, sink)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         # Fail at startup, not on the first tool call.
         if owns_redis:
             await store.ping()
-        if owns_pins:
-            await pins.start()
+        if db is not None:
+            await db.start()
         yield
+        await gateway.audit.stop()  # write what's queued before the pool closes
         if owns_client:
             await http.aclose()
         if owns_redis:
             await store.aclose()
-        if owns_pins:
-            await pins.close()
+        if db is not None:
+            await db.close()
 
     app = FastAPI(title="Tollgate", version=__version__, lifespan=lifespan)
     app.state.gateway = gateway
@@ -169,54 +181,69 @@ def create_app(
 
     @app.post("/mcp")
     async def mcp(request: Request) -> Response:
+        started = time.perf_counter()
+        event = AuditEvent()
+        response = await handle_mcp(request, event)
+        event.latency_ms = (time.perf_counter() - started) * 1000
+        gateway.audit.record(event)
+        response.headers["X-Request-Id"] = str(event.request_id)
+        return response
+
+    def error(event: AuditEvent, req_id: Any, err: RpcError, outcome: str | None = None,
+              status_code: int = 200, headers: dict[str, str] | None = None) -> JSONResponse:
+        # An outcome set earlier (e.g. "denied", "replayed") is the real reason: keep it.
+        event.outcome = event.outcome or outcome or outcome_for_error(err.code)
+        event.error_code = err.code
+        return JSONResponse(error_response(req_id, err), status_code=status_code, headers=headers)
+
+    async def handle_mcp(request: Request, event: AuditEvent) -> Response:
         # Authenticate before reading the body: unknown callers get nothing.
         try:
             agent = gateway.auth.agent_id(request.headers.get("authorization"))
         except AuthError as exc:
             log.info("rejected request: %s", exc)
-            return JSONResponse(
-                error_response(None, RpcError(UNAUTHENTICATED, "Unauthorized")),
-                status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            return error(event, None, RpcError(UNAUTHENTICATED, "Unauthorized"), "unauthenticated",
+                         401, {"WWW-Authenticate": "Bearer"})
+        event.agent = agent
 
         try:
             body = json.loads(await request.body())
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return JSONResponse(error_response(None, RpcError(PARSE_ERROR, "Parse error")))
+            return error(event, None, RpcError(PARSE_ERROR, "Parse error"), "invalid_request")
 
         if not isinstance(body, dict) or body.get("jsonrpc") != "2.0" or not isinstance(body.get("method"), str):
-            return JSONResponse(error_response(None, RpcError(INVALID_REQUEST, "Invalid Request")))
+            return error(event, None, RpcError(INVALID_REQUEST, "Invalid Request"), "invalid_request")
+        event.method = body["method"]
 
         if "id" not in body:  # notification: acknowledge, nothing to return
+            event.outcome = "notification"
             return Response(status_code=202)
 
         req_id = body["id"]
         params = body.get("params") or {}
         if not isinstance(params, dict):
-            return JSONResponse(error_response(req_id, RpcError(INVALID_PARAMS, "params must be an object")))
+            return error(event, req_id, RpcError(INVALID_PARAMS, "params must be an object"), "invalid_request")
 
         idem_key = request.headers.get("idempotency-key")
         if idem_key is not None and not 0 < len(idem_key) <= MAX_IDEMPOTENCY_KEY_LEN:
-            return JSONResponse(error_response(req_id, RpcError(
-                INVALID_REQUEST, f"Idempotency-Key must be 1-{MAX_IDEMPOTENCY_KEY_LEN} characters")))
+            return error(event, req_id, RpcError(
+                INVALID_REQUEST, f"Idempotency-Key must be 1-{MAX_IDEMPOTENCY_KEY_LEN} characters"), "invalid_request")
 
         try:
-            result = await gateway.handle(agent, body["method"], params, idem_key)
+            result = await gateway.handle(agent, body["method"], params, idem_key, event)
         except RateLimited as err:
-            return JSONResponse(
-                error_response(req_id, err),
-                status_code=429,
-                headers={"Retry-After": str(err.retry_after_s)},
-            )
+            return error(event, req_id, err, status_code=429, headers={"Retry-After": str(err.retry_after_s)})
         except RpcError as err:
-            return JSONResponse(error_response(req_id, err))
+            return error(event, req_id, err)
         except (RedisError, *DB_ERRORS):  # fail closed: limits, idempotency and pins can't be checked
             log.exception("state store unavailable for %s", body["method"])
-            return JSONResponse(error_response(req_id, RpcError(STATE_STORE_UNAVAILABLE, "Gateway state store unavailable")))
+            return error(event, req_id, RpcError(STATE_STORE_UNAVAILABLE, "Gateway state store unavailable"))
         except Exception:  # never leak a stack trace to the agent
             log.exception("unhandled error for %s", body["method"])
-            return JSONResponse(error_response(req_id, RpcError(-32603, "Internal error")))
+            return error(event, req_id, RpcError(INTERNAL_ERROR, "Internal error"), "internal_error")
+
+        is_tool_error = isinstance(result, dict) and result.get("isError") is True
+        event.outcome = event.outcome or ("tool_error" if is_tool_error else "ok")
         return JSONResponse(result_response(req_id, result))
 
     return app

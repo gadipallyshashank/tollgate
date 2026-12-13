@@ -95,7 +95,7 @@ class ToolRegistry:
         tools: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(MAX_PAGES):
-            result = await upstream.rpc("tools/list", {"cursor": cursor} if cursor else {}, retry_safe=True)
+            result, _ = await upstream.rpc("tools/list", {"cursor": cursor} if cursor else {}, retry_safe=True)
             tools.extend(result.get("tools", []))
             cursor = result.get("nextCursor")
             if not cursor:

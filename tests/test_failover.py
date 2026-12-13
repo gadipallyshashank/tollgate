@@ -15,7 +15,7 @@ from tollgate.app import create_app
 from tollgate.jsonrpc import UPSTREAM_OUTCOME_UNKNOWN, UPSTREAM_UNAVAILABLE
 
 from .conftest import SECRET, RoutingTransport, make_config, rpc
-from .fakes import FakePinStore
+from .fakes import FakeAuditSink, FakePinStore
 
 TIMEOUT_S = 0.2
 SLOW = {"mode": "slow", "delay_s": 1.0}  # longer than TIMEOUT_S
@@ -42,7 +42,7 @@ def transport(servers):
 
 async def make_client(transport, clock, redis, orders_extra=None):
     config = make_config(upstreams=[upstream("orders", **(orders_extra or {})), upstream("payments")])
-    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=clock, redis=redis, pin_store=FakePinStore())
+    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=clock, redis=redis, pin_store=FakePinStore(), audit_sink=FakeAuditSink())
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate")
 
 

@@ -7,7 +7,7 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
 
-  postgres:       # tool pins (and, from Milestone 4b, the audit log)
+  postgres:       # tool pins and the audit log
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: tollgate

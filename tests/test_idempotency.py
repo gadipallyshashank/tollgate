@@ -25,7 +25,7 @@ from tollgate.jsonrpc import (
 )
 
 from .conftest import SECRET, FakeClock, RoutingTransport, make_config, post_rpc, rpc
-from .fakes import FakePinStore
+from .fakes import FakeAuditSink, FakePinStore
 
 REFUND = {"name": "payments__refund_order", "arguments": {"order_id": 9281, "amount": 49.99}}
 
@@ -46,7 +46,7 @@ async def client(transport, redis):
         {"name": "orders", "urls": ["http://orders/mcp"]},
         {"name": "payments", "urls": ["http://payments/mcp"], "timeout_s": 0.2},
     ])
-    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=FakeClock(), redis=redis, pin_store=FakePinStore())
+    app = create_app(config, SECRET, client=httpx.AsyncClient(transport=transport), clock=FakeClock(), redis=redis, pin_store=FakePinStore(), audit_sink=FakeAuditSink())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as c:
         yield c
 
@@ -137,7 +137,7 @@ async def test_key_length_is_checked(client):
 async def test_redis_down_fails_closed(transport, payments):
     server = fakeredis.FakeServer()
     redis = aioredis.FakeRedis(server=server)
-    app = create_app(make_config(), SECRET, client=httpx.AsyncClient(transport=transport), redis=redis, pin_store=FakePinStore())
+    app = create_app(make_config(), SECRET, client=httpx.AsyncClient(transport=transport), redis=redis, pin_store=FakePinStore(), audit_sink=FakeAuditSink())
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tollgate") as client:
         server.connected = False
         resp = await post_rpc(client, "tools/call", REFUND, idem_key="k")
