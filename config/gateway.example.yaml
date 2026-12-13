@@ -15,6 +15,10 @@ redis_url: "redis://127.0.0.1:6379/0"
 # Tool pins and the audit log live here (docker compose up -d postgres; it listens on 5433).
 postgres_dsn: "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"
 
+# Tracing: uncomment to send OpenTelemetry traces (docker compose up -d jaeger).
+# otel:
+#   endpoint: "http://127.0.0.1:4318"
+
 # Tokens must be HS256 JWTs signed with the TOLLGATE_JWT_SECRET env var.
 auth:
   issuer: tollgate-dev

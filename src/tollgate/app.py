@@ -12,10 +12,14 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from opentelemetry import trace
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from . import __version__
+from . import __version__, tracing
 from .audit import AuditEvent, AuditLog, AuditSink, outcome_for_error
 from .auth import AuthError, Authenticator
 from .breaker import Clock
@@ -48,10 +52,11 @@ MAX_IDEMPOTENCY_KEY_LEN = 255
 
 class Gateway:
     def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock,
-                 redis: Redis, pin_store: PinStore, audit_sink: AuditSink):
+                 redis: Redis, pin_store: PinStore, audit_sink: AuditSink, tracer: trace.Tracer):
         self.config = config
         self.client = client
-        upstreams = [Upstream(u, client, config.protocol_version, clock) for u in config.upstreams]
+        self.tracer = tracer
+        upstreams = [Upstream(u, client, config.protocol_version, clock, tracer) for u in config.upstreams]
         self.registry = ToolRegistry(upstreams, config.separator, PinChecker(pin_store))
         self.auth = Authenticator(jwt_secret, config.auth.issuer, config.auth.audience)
         self.policy = Policy({name: a.allow for name, a in config.agents.items()})
@@ -92,10 +97,12 @@ class Gateway:
             # for hidden tools. The audit log records the real reason.
             event.outcome = "denied"
             raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
-        await self.limiter.check(agent)  # raises RateLimited
+        with self.tracer.start_as_current_span("tollgate.rate_limit"):
+            await self.limiter.check(agent)  # raises RateLimited
         upstream, tool = self.registry.resolve(name)
         event.upstream = upstream.name
-        await self.registry.check_callable(upstream, tool)  # listed, and its pin matches
+        with self.tracer.start_as_current_span("tollgate.pin_check"):
+            await self.registry.check_callable(upstream, tool)  # listed, and its pin matches
 
         if idem_key is None:
             try:
@@ -105,7 +112,8 @@ class Gateway:
 
         fp = fingerprint(name, params.get("arguments"))
         lock_ttl_s = math.ceil(upstream.cfg.timeout_s * len(upstream.replicas)) + LOCK_MARGIN_S
-        saved = await self.idempotency.claim(agent, idem_key, fp, lock_ttl_s)
+        with self.tracer.start_as_current_span("tollgate.idempotency_claim"):
+            saved = await self.idempotency.claim(agent, idem_key, fp, lock_ttl_s)
         if saved is not None:
             log.info("agent %s: replayed saved response for Idempotency-Key %s", agent, idem_key)
             event.outcome = "replayed"
@@ -144,17 +152,25 @@ def create_app(
     redis: Redis | None = None,
     pin_store: PinStore | None = None,
     audit_sink: AuditSink | None = None,
+    tracer_provider: TracerProvider | None = None,
 ) -> FastAPI:
-    """Build the app. Tests pass in their own client, clock and stores;
-    otherwise the real ones are created from the config."""
+    """Build the app. Tests pass in their own client, clock, stores and tracer
+    provider; otherwise the real ones are created from the config."""
+    owns_provider = tracer_provider is None
+    provider = tracer_provider or tracing.provider_from_config(config.otel)
     owns_client = client is None
     http = client or httpx.AsyncClient(limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
+    if provider is not None:
+        HTTPXClientInstrumentor.instrument_client(http, tracer_provider=provider)  # also forwards traceparent
+        if owns_provider:  # Redis instrumentation patches the library globally: only for the real app
+            from opentelemetry.instrumentation.redis import RedisInstrumentor
+            RedisInstrumentor().instrument(tracer_provider=provider)
     owns_redis = redis is None
     store = redis or Redis.from_url(config.redis_url)
     db = Database(config.postgres_dsn) if pin_store is None or audit_sink is None else None
     pins = pin_store or PostgresPinStore(db)
     sink = audit_sink or PostgresAuditSink(db)
-    gateway = Gateway(config, http, jwt_secret, clock, store, pins, sink)
+    gateway = Gateway(config, http, jwt_secret, clock, store, pins, sink, tracing.tracer_for(provider))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -171,9 +187,13 @@ def create_app(
             await store.aclose()
         if db is not None:
             await db.close()
+        if provider is not None and owns_provider:
+            provider.shutdown()  # export the spans still buffered
 
     app = FastAPI(title="Tollgate", version=__version__, lifespan=lifespan)
     app.state.gateway = gateway
+    if provider is not None:
+        FastAPIInstrumentor.instrument_app(app, tracer_provider=provider, excluded_urls="healthz")
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -187,6 +207,13 @@ def create_app(
         event.latency_ms = (time.perf_counter() - started) * 1000
         gateway.audit.record(event)
         response.headers["X-Request-Id"] = str(event.request_id)
+        # Put the audit fields on the request's server span, so a trace and
+        # its audit row can be matched by request id.
+        span = trace.get_current_span()
+        for key, value in ((tracing.REQUEST_ID, str(event.request_id)), (tracing.AGENT, event.agent),
+                           (tracing.TOOL, event.tool), (tracing.OUTCOME, event.outcome)):
+            if value is not None:
+                span.set_attribute(key, value)
         return response
 
     def error(event: AuditEvent, req_id: Any, err: RpcError, outcome: str | None = None,

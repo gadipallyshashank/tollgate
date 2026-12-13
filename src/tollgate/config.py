@@ -44,6 +44,12 @@ class AgentConfig(BaseModel):
     rate_limit: RateLimitConfig | None = None  # None: not rate limited
 
 
+class OtelConfig(BaseModel):
+    endpoint: str | None = Field(default=None, description="OTLP/HTTP base URL, e.g. http://127.0.0.1:4318. "
+                                                            "Unset: tracing is off.")
+    service_name: str = "tollgate"
+
+
 class GatewayConfig(BaseModel):
     upstreams: list[UpstreamConfig] = Field(min_length=1)
     separator: str = Field(default="__", min_length=1)
@@ -53,6 +59,7 @@ class GatewayConfig(BaseModel):
     redis_url: str = "redis://127.0.0.1:6379/0"
     postgres_dsn: str = "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"
     idempotency_ttl_s: int = Field(default=86400, gt=0, description="How long saved responses are kept.")
+    otel: OtelConfig = Field(default_factory=OtelConfig)
 
     @model_validator(mode="after")
     def _check_names(self) -> "GatewayConfig":

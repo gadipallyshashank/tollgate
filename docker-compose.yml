@@ -1,5 +1,5 @@
 # Local services for Tollgate. Start what you need, e.g.:
-#   docker compose up -d redis postgres
+#   docker compose up -d redis postgres jaeger
 # The credentials are for local development only.
 services:
   redis:          # rate-limit buckets and idempotency keys
@@ -17,6 +17,12 @@ services:
       - "127.0.0.1:5433:5432"   # 5433: leaves 5432 free for a locally installed Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
+
+  jaeger:         # trace viewer: http://127.0.0.1:16686 (receives OTLP/HTTP on 4318)
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
 
 volumes:
   pgdata:

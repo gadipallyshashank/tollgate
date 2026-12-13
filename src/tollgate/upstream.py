@@ -8,7 +8,10 @@ import logging
 from typing import Any, Callable
 
 import httpx
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
+from . import tracing
 from .breaker import CircuitBreaker
 from .config import UpstreamConfig
 from .jsonrpc import UPSTREAM_OUTCOME_UNKNOWN, UPSTREAM_UNAVAILABLE, RpcError
@@ -43,11 +46,12 @@ class Upstream:
     _ids = itertools.count(1)
 
     def __init__(self, cfg: UpstreamConfig, client: httpx.AsyncClient, protocol_version: str,
-                 clock: Callable[[], float]):
+                 clock: Callable[[], float], tracer: trace.Tracer):
         self.cfg = cfg
         self.name = cfg.name
         self._client = client
         self._protocol_version = protocol_version
+        self._tracer = tracer
         b = cfg.breaker
         self.replicas = [Replica(url, CircuitBreaker(b.failure_threshold, b.reset_timeout_s, clock))
                          for url in cfg.urls]
@@ -65,31 +69,41 @@ class Upstream:
         Raises RpcError if a replica answered with a JSON-RPC error (passed
         through to the caller), or UpstreamError if no replica gave a result.
         """
-        errors: list[str] = []
-        maybe_executed = False
-        for i, replica in enumerate(self.replicas):
-            label = f"{self.name}[{i}]"  # replica index, not URL: errors reach agents
-            if not replica.breaker.allow():
-                errors.append(f"{label}: circuit open")
-                continue
-            try:
-                result = await self._send(replica.url, label, method, params)
-            except UpstreamError as exc:
-                replica.breaker.record_failure()
-                log.warning("%s %s failed on %s: %s", method, self.name, replica.url, exc)
-                errors.append(str(exc))
-                maybe_executed = maybe_executed or exc.maybe_executed
-                if exc.maybe_executed and not retry_safe:
-                    break  # another replica could run a side effect a second time
-                continue
-            except RpcError:
-                replica.breaker.record_success()  # it answered, so it is healthy
-                raise
-            replica.breaker.record_success()
-            if i > 0:
-                log.info("%s %s served by replica %d after failover", method, self.name, i)
-            return result, i
-        raise UpstreamError("; ".join(errors), maybe_executed)
+        with self._tracer.start_as_current_span(f"tollgate.upstream {method}") as span:
+            span.set_attribute(tracing.UPSTREAM, self.name)
+            errors: list[str] = []
+            maybe_executed = False
+            for i, replica in enumerate(self.replicas):
+                label = f"{self.name}[{i}]"  # replica index, not URL: errors reach agents
+                if not replica.breaker.allow():
+                    errors.append(f"{label}: circuit open")
+                    span.add_event("replica skipped: circuit open", {tracing.REPLICA: i})
+                    continue
+                with self._tracer.start_as_current_span(f"tollgate.attempt {label}") as attempt:
+                    attempt.set_attribute(tracing.REPLICA, i)
+                    attempt.set_attribute(tracing.BREAKER_STATE, replica.breaker.state)
+                    try:
+                        result = await self._send(replica.url, label, method, params)
+                    except UpstreamError as exc:
+                        replica.breaker.record_failure()
+                        log.warning("%s %s failed on %s: %s", method, self.name, replica.url, exc)
+                        attempt.set_status(Status(StatusCode.ERROR, str(exc)))
+                        attempt.set_attribute(tracing.MAYBE_EXECUTED, exc.maybe_executed)
+                        errors.append(str(exc))
+                        maybe_executed = maybe_executed or exc.maybe_executed
+                        if exc.maybe_executed and not retry_safe:
+                            break  # another replica could run a side effect a second time
+                        continue
+                    except RpcError:
+                        replica.breaker.record_success()  # it answered, so it is healthy
+                        raise
+                replica.breaker.record_success()
+                if i > 0:
+                    log.info("%s %s served by replica %d after failover", method, self.name, i)
+                span.set_attribute(tracing.REPLICA, i)
+                return result, i
+            span.set_status(Status(StatusCode.ERROR, "; ".join(errors)))
+            raise UpstreamError("; ".join(errors), maybe_executed)
 
     async def _send(self, url: str, label: str, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         req_id = next(self._ids)

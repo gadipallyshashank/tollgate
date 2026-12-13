@@ -25,14 +25,15 @@ class RoutingTransport(httpx.AsyncBaseTransport):
     """Dispatches requests to ASGI apps by hostname.
 
     Unknown hosts, and hosts added to `down`, refuse connections. Read timeouts
-    are enforced (httpx's ASGI transport ignores them), and `requests` counts
-    the requests each host received.
+    are enforced (httpx's ASGI transport ignores them), `requests` counts the
+    requests each host received, and `headers` keeps their headers.
     """
 
     def __init__(self, apps: dict[str, Any]):
         self.transports = {host: httpx.ASGITransport(app=app) for host, app in apps.items()}
         self.down: set[str] = set()
         self.requests: Counter[str] = Counter()
+        self.headers: dict[str, list[httpx.Headers]] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -40,6 +41,7 @@ class RoutingTransport(httpx.AsyncBaseTransport):
         if transport is None or host in self.down:
             raise httpx.ConnectError("connection refused", request=request)
         self.requests[host] += 1
+        self.headers.setdefault(host, []).append(request.headers)
         timeout = request.extensions.get("timeout", {}).get("read")
         try:
             async with asyncio.timeout(timeout):  # not wait_for: see the note in tollgate/audit.py
