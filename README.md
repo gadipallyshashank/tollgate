@@ -6,7 +6,7 @@ AI agents call tools (refund an order, query a database, send an email) through 
 
 New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through one request and a double-refund example. [MCP gateway comparison](docs/mcp-gateway-comparison.md) covers the existing gateways and the gaps Tollgate targets.
 
-> **Status: Milestone 4 (integrity and visibility) done.** Benchmarks (Milestone 5) are next; no performance numbers are published yet. See [Roadmap](#roadmap).
+> **Status: Milestones 1–5 done**, including measured [benchmarks](docs/benchmarks.md). See [Roadmap](#roadmap).
 
 ## What works today
 
@@ -22,9 +22,17 @@ New to the idea? [How Tollgate works](docs/how-tollgate-works.md) walks through 
 - **Audit log.** Every `/mcp` request becomes one row in Postgres: time, request ID, agent, tool, arguments, idempotency key, outcome, error code, upstream, the replica that served it, and latency. Outcomes record the real reason, e.g. `denied` for a policy refusal even though the agent was told "Unknown tool", and `replayed` for an idempotent retry. Each response carries the request ID in an `X-Request-Id` header. Rows are queued in memory and written in batches by a background task, so the database is never on a tool call's path. If Postgres is down, audit rows are dropped and counted, and tool calls keep working.
 - **Tracing.** With an OTLP endpoint configured, every request is traced with OpenTelemetry. The trace shows the gateway's steps (rate limit, pin check, idempotency claim), each replica attempt (with breaker state, and whether the tool may have run), skipped replicas, and the Redis commands and HTTP calls underneath. An agent's `traceparent` is continued, and Tollgate forwards it to the tool server, so one trace covers agent → gateway → tool. The request ID, agent, tool and outcome are on the request's span, matching its audit row. Off by default.
 - **Idempotency keys.** Send `Idempotency-Key: <key>` with a `tools/call`, and a retry with the same key gets the saved response instead of running the tool again, even through a different gateway instance. The key is claimed with Redis `SET NX`, so two requests racing with one key can't both run it. If the call may have run but the outcome is unknown (a timeout), that error is saved too, so a retry can't run it a second time. If the call certainly never arrived, the key is released and a retry can run it. Reusing a key for different arguments is refused. Keys are scoped per agent and kept for 24 hours.
-- **Replicas and circuit breakers.** Each upstream can list several replica URLs, tried in order. Each replica has its own circuit breaker: after a number of failures in a row it opens, and calls skip that replica until a trial call after the reset timeout succeeds.
+- **Replicas and circuit breakers.** Each upstream can list several replica URLs, tried in order. Each replica has its own circuit breaker: after a number of failures in a row it opens, and calls skip that replica until a trial call after the reset timeout succeeds. Each replica also has its own connection pool, so calls stuck connecting to a dead replica can't use up the connections the healthy one needs, and a separate, shorter connect timeout (`connect_timeout_s`) detects a dead replica sooner than the call timeout would.
 - **Failover that won't run a side effect twice.** If the connection is refused, the request never arrived, so the call moves to the next replica. After a timeout or a 5xx the tool may already have run, so only read-only or idempotent tools move on. Calls to other tools return "outcome unknown" (-32004) instead of risking a double refund. Tollgate reads `readOnlyHint` and `idempotentHint` from each server's tool definitions, and the config can override them. See [When failover is safe](docs/how-tollgate-works.md#when-failover-is-safe).
 - **Mock servers.** `orders` and `payments` mock MCP servers with deterministic state. The payments mock records every refund it executes, so duplicate side effects can be counted exactly. `POST /_faults` switches a mock between `ok`, `fail` (HTTP 503) and `slow` (does the work, then answers late), for testing failover.
+
+## Performance
+
+Measured on one laptop (i7-11370H, Windows 11, everything on the same machine); full method and caveats in [docs/benchmarks.md](docs/benchmarks.md).
+
+- **Overhead per call:** +3.5 ms at p50 and +6.3 ms at p99 over calling the tool server directly; +7.3 ms / +13.2 ms with a rate limit and an idempotency key (3 Redis round trips).
+- **Throughput:** 328 req/s at 64 concurrent requests from one gateway process. Spreading upstream calls over 16 HTTP clients instead of one shared client raised this from 141 req/s and cut p99 from 1.8 s to 0.35 s.
+- **Failover:** with the primary replica killed under 100 req/s of read-only calls, no request failed. A 0.25 s connect timeout brought recovery from about 2.1 s to 0.28 s and the worst request from 2.9 s to under 0.4 s.
 
 ## Quickstart
 
@@ -104,6 +112,7 @@ upstreams:
   - name: orders
     urls: ["http://127.0.0.1:9001/mcp", "http://127.0.0.1:9011/mcp"]   # replicas, tried in order
     timeout_s: 5
+    connect_timeout_s: 1    # give up on a connection sooner than on a call (the default; capped by timeout_s)
   - name: payments
     urls: ["http://127.0.0.1:9002/mcp", "http://127.0.0.1:9012/mcp"]
     timeout_s: 5
@@ -126,6 +135,8 @@ agents:                     # agent id = the token's "sub"; unlisted agents can 
 redis_url: "redis://127.0.0.1:6379/0"   # the default
 idempotency_ttl_s: 86400                # how long saved responses are kept (the default)
 postgres_dsn: "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"   # the default
+http_clients: 16            # per replica, upstream calls are spread over this many HTTP clients (the default)
+upstream_connections: 128   # per replica, shared by those clients (the default)
 ```
 
 Upstream names must be unique and must not contain the separator. The secret must be at least 32 bytes, and the gateway refuses to start without one. The gateway connects to Redis and Postgres at startup and won't start without them. If either goes down while it runs, `tools/call` fails closed (-32005): without them it can't keep rate limits, idempotency promises or pin checks. The Docker Postgres listens on port 5433, so it doesn't clash with a locally installed Postgres on 5432.
@@ -210,6 +221,7 @@ src/tollgate/
   jsonrpc.py    JSON-RPC 2.0 helpers and error codes
   config.py     YAML config, validated with pydantic
 mock_servers/   deterministic mock MCP servers (orders, payments)
+bench/          load generator and benchmark runner (python -m bench.run)
 config/         example gateway config
 tests/          pytest suite
 docs/           design notes
@@ -221,10 +233,10 @@ docs/           design notes
 2. **Access control:** JWT authentication, per-agent tool policy (also filters `tools/list`), rate limiting. *(done)*
 3. **Reliability:** replicas, circuit breakers, safe failover, idempotency keys, and rate limits shared through Redis. *(done)*
 4. **Integrity and visibility:** tool-definition pinning, audit log in Postgres, OpenTelemetry traces. *(done)*
-5. **Benchmarks:** p50/p99 latency overhead, throughput and failover time, plus an experiment that runs agents through Tollgate while a fault injector breaks the tool servers.
+5. **Benchmarks:** p50/p99 latency overhead, throughput and failover time. *(done, see [docs/benchmarks.md](docs/benchmarks.md))*
 
-Benchmark numbers will be published here only after they have been measured.
+Next: an experiment that runs real agents through Tollgate while a fault injector breaks the tool servers, as part of a separate agent evaluation platform.
 
 ## Stack
 
-Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, Redis (rate limits, idempotency keys), Postgres with asyncpg (tool pins, audit log), OpenTelemetry (Jaeger locally), Docker Compose, pytest, fakeredis. Planned: Locust or k6.
+Python 3.11, FastAPI, httpx (async), pydantic, PyYAML, PyJWT, Redis (rate limits, idempotency keys), Postgres with asyncpg (tool pins, audit log), OpenTelemetry (Jaeger locally), Docker Compose, pytest, fakeredis. Benchmarks use a small load generator of their own (`bench/loadgen.py`).

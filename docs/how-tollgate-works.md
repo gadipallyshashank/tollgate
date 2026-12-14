@@ -82,7 +82,7 @@ Failing over a call with side effects is only safe if the first replica certainl
 
 | What happened on the first replica | Read-only or idempotent tools, and `tools/list` | Tools with side effects |
 |---|---|---|
-| Connection refused, or breaker open: the request never arrived | Try the next replica | Try the next replica |
+| Connection refused or not made within `connect_timeout_s`, or breaker open: the request never arrived | Try the next replica | Try the next replica |
 | Timeout or HTTP 5xx: the tool may already have run | Try the next replica | **Stop.** Return "outcome unknown" (-32004) |
 
 Suppose the primary payments server runs a refund but answers too late, and the gateway sends the call to the replica anyway. Then the customer is refunded twice, and an idempotency key at the gateway wouldn't help, because the two replicas don't share it. So Tollgate returns "outcome unknown" instead, and the agent or a person checks before trying again.
