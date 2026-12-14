@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from opentelemetry.trace import NoOpTracer
 
 from mock_servers.server import create_mock_app, orders_server, payments_server
 from tollgate.app import create_app
+from tollgate.config import UpstreamConfig
 from tollgate.jsonrpc import UPSTREAM_OUTCOME_UNKNOWN, UPSTREAM_UNAVAILABLE
+from tollgate.upstream import Upstream
 
 from .conftest import SECRET, RoutingTransport, make_config, rpc
 from .fakes import FakeAuditSink, FakePinStore
@@ -133,3 +136,35 @@ async def test_open_breaker_skips_primary_then_trial_recovers_it(client, transpo
     before_b = transport.requests["orders-b"]
     await rpc(client, "tools/call", LOOKUP)  # trial worked: breaker closed, primary serves again
     assert transport.requests["orders-a"] == 4 and transport.requests["orders-b"] == before_b
+
+
+async def test_connect_timeout_is_separate_and_capped(clock):
+    seen = []
+
+    class Capture(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            seen.append(request.extensions["timeout"])
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    async with httpx.AsyncClient(transport=Capture()) as http:
+        for cfg, expected_connect in (({"timeout_s": 5, "connect_timeout_s": 0.25}, 0.25),
+                                      ({"timeout_s": 0.1, "connect_timeout_s": 1.0}, 0.1)):
+            up = Upstream(UpstreamConfig(name="x", urls=["http://x/mcp"], **cfg), lambda url: http, "2026-07-28", clock,
+                          NoOpTracer())
+            await up.rpc("ping")
+            assert seen[-1]["connect"] == expected_connect
+            assert seen[-1]["read"] == cfg["timeout_s"]
+
+
+async def test_each_replica_gets_its_own_connection_pool(redis):
+    # A bulkhead: requests stuck connecting to a dead replica must not use up
+    # the connections that failover to the healthy replica needs.
+    config = make_config(upstreams=[{"name": "orders", "urls": ["http://a/mcp", "http://b/mcp"]}],
+                         http_clients=4, upstream_connections=16)
+    app = create_app(config, SECRET, redis=redis, pin_store=FakePinStore(), audit_sink=FakeAuditSink())
+    a, b = (r.client for r in app.state.gateway.registry._upstreams["orders"].replicas)
+    assert a is not b
+    assert len(a.clients) == len(b.clients) == 4
+    assert a.clients[0]._transport._pool._max_connections == 4  # 16 connections over 4 clients
+    for pool in (a, b):
+        await pool.aclose()

@@ -19,6 +19,12 @@ class UpstreamConfig(BaseModel):
     name: str = Field(description="Namespace prefixed to this server's tool names.")
     urls: list[str] = Field(min_length=1, description="Replicas, tried in order; the first is primary.")
     timeout_s: float = Field(default=10.0, gt=0)
+    connect_timeout_s: float = Field(
+        default=1.0, gt=0,
+        description="Limit on opening a connection (capped at timeout_s). A dead replica can take the "
+                    "whole connect timeout to fail (about 2 s on Windows), so keeping it short makes "
+                    "failover fast.",
+    )
     breaker: BreakerConfig = Field(default_factory=BreakerConfig)
     retry_safe: dict[str, bool] = Field(
         default_factory=dict,
@@ -60,6 +66,10 @@ class GatewayConfig(BaseModel):
     postgres_dsn: str = "postgresql://tollgate:tollgate@127.0.0.1:5433/tollgate"
     idempotency_ttl_s: int = Field(default=86400, gt=0, description="How long saved responses are kept.")
     otel: OtelConfig = Field(default_factory=OtelConfig)
+    # Per replica: calls are spread over this many httpx clients, which share
+    # `upstream_connections`. One shared client slows down under load (see ClientSet).
+    http_clients: int = Field(default=16, ge=1)
+    upstream_connections: int = Field(default=128, ge=1)
 
     @model_validator(mode="after")
     def _check_names(self) -> "GatewayConfig":

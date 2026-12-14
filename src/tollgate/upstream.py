@@ -34,10 +34,34 @@ class UpstreamError(Exception):
         self.maybe_executed = maybe_executed
 
 
+class ClientSet:
+    """Several httpx clients, used in turn, in place of one shared client.
+
+    Benchmarks showed one httpx client slowing down as more requests wait on
+    its connection pool at once: at 64 concurrent requests one client managed
+    about a third of the throughput of the same load spread over 16 clients.
+    """
+
+    def __init__(self, clients: list[httpx.AsyncClient]):
+        self.clients = clients
+        self._next = itertools.cycle(clients)
+
+    async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+        return await next(self._next).post(*args, **kwargs)
+
+    async def aclose(self) -> None:
+        for client in self.clients:
+            await client.aclose()
+
+
+HttpClient = httpx.AsyncClient | ClientSet
+
+
 class Replica:
-    def __init__(self, url: str, breaker: CircuitBreaker):
+    def __init__(self, url: str, breaker: CircuitBreaker, client: HttpClient):
         self.url = url
         self.breaker = breaker
+        self.client = client  # its own connection pool (see create_app)
 
 
 class Upstream:
@@ -45,15 +69,15 @@ class Upstream:
 
     _ids = itertools.count(1)
 
-    def __init__(self, cfg: UpstreamConfig, client: httpx.AsyncClient, protocol_version: str,
+    def __init__(self, cfg: UpstreamConfig, client_for: Callable[[str], HttpClient], protocol_version: str,
                  clock: Callable[[], float], tracer: trace.Tracer):
+        """`client_for(url)` gives the HTTP client to use for a replica's URL."""
         self.cfg = cfg
         self.name = cfg.name
-        self._client = client
         self._protocol_version = protocol_version
         self._tracer = tracer
         b = cfg.breaker
-        self.replicas = [Replica(url, CircuitBreaker(b.failure_threshold, b.reset_timeout_s, clock))
+        self.replicas = [Replica(url, CircuitBreaker(b.failure_threshold, b.reset_timeout_s, clock), client_for(url))
                          for url in cfg.urls]
 
     async def rpc(self, method: str, params: dict[str, Any] | None = None,
@@ -83,7 +107,7 @@ class Upstream:
                     attempt.set_attribute(tracing.REPLICA, i)
                     attempt.set_attribute(tracing.BREAKER_STATE, replica.breaker.state)
                     try:
-                        result = await self._send(replica.url, label, method, params)
+                        result = await self._send(replica, label, method, params)
                     except UpstreamError as exc:
                         replica.breaker.record_failure()
                         log.warning("%s %s failed on %s: %s", method, self.name, replica.url, exc)
@@ -105,20 +129,20 @@ class Upstream:
             span.set_status(Status(StatusCode.ERROR, "; ".join(errors)))
             raise UpstreamError("; ".join(errors), maybe_executed)
 
-    async def _send(self, url: str, label: str, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+    async def _send(self, replica: Replica, label: str, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         req_id = next(self._ids)
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
         try:
-            resp = await self._client.post(
-                url,
+            resp = await replica.client.post(
+                replica.url,
                 json=payload,
                 headers={
                     "Accept": "application/json, text/event-stream",
                     "MCP-Protocol-Version": self._protocol_version,
                 },
-                timeout=self.cfg.timeout_s,
+                timeout=httpx.Timeout(self.cfg.timeout_s, connect=min(self.cfg.connect_timeout_s, self.cfg.timeout_s)),
             )
         except NOT_DELIVERED as exc:
             raise UpstreamError(f"{label}: {type(exc).__name__}", maybe_executed=False) from exc

@@ -7,7 +7,7 @@ import logging
 import math
 import time
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -42,7 +42,7 @@ from .pins import PinChecker, PinStore
 from .policy import Policy
 from .ratelimit import RateLimited, RateLimiter
 from .registry import ToolRegistry
-from .upstream import Upstream, UpstreamError, to_rpc_error
+from .upstream import ClientSet, HttpClient, Upstream, UpstreamError, to_rpc_error
 
 log = logging.getLogger(__name__)
 
@@ -51,12 +51,11 @@ MAX_IDEMPOTENCY_KEY_LEN = 255
 
 
 class Gateway:
-    def __init__(self, config: GatewayConfig, client: httpx.AsyncClient, jwt_secret: str, clock: Clock,
+    def __init__(self, config: GatewayConfig, client_for: Callable[[str], HttpClient], jwt_secret: str, clock: Clock,
                  redis: Redis, pin_store: PinStore, audit_sink: AuditSink, tracer: trace.Tracer):
         self.config = config
-        self.client = client
         self.tracer = tracer
-        upstreams = [Upstream(u, client, config.protocol_version, clock, tracer) for u in config.upstreams]
+        upstreams = [Upstream(u, client_for, config.protocol_version, clock, tracer) for u in config.upstreams]
         self.registry = ToolRegistry(upstreams, config.separator, PinChecker(pin_store))
         self.auth = Authenticator(jwt_secret, config.auth.issuer, config.auth.audience)
         self.policy = Policy({name: a.allow for name, a in config.agents.items()})
@@ -158,19 +157,34 @@ def create_app(
     provider; otherwise the real ones are created from the config."""
     owns_provider = tracer_provider is None
     provider = tracer_provider or tracing.provider_from_config(config.otel)
-    owns_client = client is None
-    http = client or httpx.AsyncClient(limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
-    if provider is not None:
-        HTTPXClientInstrumentor.instrument_client(http, tracer_provider=provider)  # also forwards traceparent
-        if owns_provider:  # Redis instrumentation patches the library globally: only for the real app
-            from opentelemetry.instrumentation.redis import RedisInstrumentor
-            RedisInstrumentor().instrument(tracer_provider=provider)
+    # Each replica URL gets its own connection pool (a bulkhead). With one pool
+    # for all replicas, requests stuck connecting to a dead replica used up every
+    # connection, and failover requests to the healthy replica queued behind them.
+    pools: dict[str, ClientSet] = {}
+    per_client = math.ceil(config.upstream_connections / config.http_clients)
+    limits = httpx.Limits(max_connections=per_client, max_keepalive_connections=per_client)
+
+    def client_for(url: str) -> HttpClient:
+        if client is not None:  # tests: one client for everything
+            return client
+        if url not in pools:
+            pools[url] = ClientSet([httpx.AsyncClient(limits=limits) for _ in range(config.http_clients)])
+            if provider is not None:
+                for c in pools[url].clients:
+                    HTTPXClientInstrumentor.instrument_client(c, tracer_provider=provider)  # also forwards traceparent
+        return pools[url]
+
+    if client is not None and provider is not None:
+        HTTPXClientInstrumentor.instrument_client(client, tracer_provider=provider)
+    if provider is not None and owns_provider:  # Redis instrumentation patches the library globally: only for the real app
+        from opentelemetry.instrumentation.redis import RedisInstrumentor
+        RedisInstrumentor().instrument(tracer_provider=provider)
     owns_redis = redis is None
     store = redis or Redis.from_url(config.redis_url)
     db = Database(config.postgres_dsn) if pin_store is None or audit_sink is None else None
     pins = pin_store or PostgresPinStore(db)
     sink = audit_sink or PostgresAuditSink(db)
-    gateway = Gateway(config, http, jwt_secret, clock, store, pins, sink, tracing.tracer_for(provider))
+    gateway = Gateway(config, client_for, jwt_secret, clock, store, pins, sink, tracing.tracer_for(provider))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -181,8 +195,8 @@ def create_app(
             await db.start()
         yield
         await gateway.audit.stop()  # write what's queued before the pool closes
-        if owns_client:
-            await http.aclose()
+        for pool in pools.values():
+            await pool.aclose()
         if owns_redis:
             await store.aclose()
         if db is not None:
